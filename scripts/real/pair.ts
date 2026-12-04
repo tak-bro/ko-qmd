@@ -20,7 +20,7 @@ import { mulberry32, pairedBootstrap } from "../../src/bench/gate.js";
 import { cohenKappa } from "../../src/bench/judge-metrics.js";
 import { ollamaChat } from "../judge/ollama.js";
 import { combine, DUEL_ID, DUEL_RUBRIC, DUEL_SCHEMA, duelKey, outcome, top1Changes, verdictOf, type Verdict } from "./duels.js";
-import { pairText } from "./labels.js";
+import { loadNote, pairText } from "./labels.js";
 import { readJson, readJsonl, realPath, yieldToLatencyBench, type GoldQuery } from "./lib.js";
 import type { Backend, RunFile } from "./run.js";
 
@@ -46,7 +46,7 @@ const duelPrompt = (q: GoldQuery, a: string, b: string): string => {
   return `질의:\n${ta.query}\n\n${side("A", ta)}\n\n${side("B", tb)}`;
 };
 const keyOf = (q: GoldQuery, x: string, y: string): string =>
-  duelKey(q.id, { file: x, hash: pairText(q, x).hash }, { file: y, hash: pairText(q, y).hash });
+  duelKey(q.id, { file: x, hash: loadNote(x).hash }, { file: y, hash: loadNote(y).hash });
 
 async function grade(judge: string, duels: readonly { q: GoldQuery; x: string; y: string }[]): Promise<void> {
   const path = duelPath(judge);
@@ -123,6 +123,7 @@ function sample(gold: readonly GoldQuery[], n: number): void {
 }
 
 function kappa(gold: readonly GoldQuery[], judge: string, set: string): void {
+  const byId = new Map(gold.map(g => [g.id, g]));
   const rows = readJson<SampleRow[]>(samplePath(set));
   const contrast = readJson<Record<string, Pick>>(contrastPath(set));
   const cat = (p: Pick) => (p === "first" ? 0 : p === "second" ? 1 : 2);
@@ -131,7 +132,7 @@ function kappa(gold: readonly GoldQuery[], judge: string, set: string): void {
   for (const r of rows) {
     const c = contrast[r.id];
     if (c === undefined) continue;
-    const w = winner(gold.find(g => g.id === r.qid)!, r.first, r.second);
+    const w = winner(byId.get(r.qid)!, r.first, r.second);
     a.push(cat(c)); b.push(cat(w === r.first ? "first" : w === r.second ? "second" : "tie"));
   }
   if (a.length === 0) fail(`kappa: no duel in set ${set} has a contrast label`);
@@ -172,7 +173,8 @@ if (cmd === "sample" || cmd === "grade" || cmd === "kappa" || cmd === "report") 
   else {
     const before = flag("before"), after = flag("after"), split = flag("split");
     if (cmd === "grade" && set) {
-      await grade(judge, readJson<SampleRow[]>(samplePath(set)).map(r => ({ q: gold.find(g => g.id === r.qid)!, x: r.first, y: r.second })));
+      const byId = new Map(gold.map(g => [g.id, g]));
+      await grade(judge, readJson<SampleRow[]>(samplePath(set)).map(r => ({ q: byId.get(r.qid)!, x: r.first, y: r.second })));
     } else {
       if (!before || !after || (split !== "dev" && split !== "heldout")) fail(`usage: pair.ts ${cmd} --before A --after B --split dev|heldout`);
       const scoped = gold.filter(q => q.split === split);
