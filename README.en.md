@@ -72,7 +72,8 @@ flowchart LR
   produced.
 - **Daemon** — re-indexes changed files before a search (once per collection every 30 s), optional query
   log (`QMD_QUERY_LOG=1`), raw `vec_score` / `fts_score` with `rerank:false`, and a per-document
-  rerank token cap (`QMD_RERANK_MAX_DOC_TOKENS`, or `rerankMaxDocTokens` per request).
+  rerank token cap (`QMD_RERANK_MAX_DOC_TOKENS`, or `rerankMaxDocTokens` per request), and a reranker
+  that evaluates the shared prompt prefix once instead of per document (`QMD_RERANK_PREFIX_REUSE=0` turns it off).
 
 ## Install
 

@@ -326,3 +326,135 @@ npx tsx scripts/rag/report.ts $R/contexts.json $R/answers-grounded.json $R/grade
 npx tsx scripts/rag/agreement.ts $R/grades-baseline.json $R/grades-baseline-reference.json $R/grades-grounded.json $R/grades-grounded-reference.json
 npx tsx scripts/rag/agreement.ts $R/grades-narrow.json $R/grades-narrow-reference.json
 ```
+
+## Stage 4 — real queries: blind top-1 duels
+
+**What.** The fixtures above are written for the test. Stage 4 measures queries people actually
+sent to the daemon. It does not ask whether the top-1 is right; no answer key exists for these
+queries. It asks whether a ranking change picked a better top-1 than before. For each query whose
+top-1 changed, a local judge reads both notes and picks the one the searcher should open first.
+The queries, notes and verdicts stay on the machine: `REAL_DIR` (default `tmp/real/`, gitignored)
+holds them, and only aggregate numbers leave it.
+
+**How.** All commands are under `scripts/real/`.
+
+1. `goldset.ts` turns a snapshot of the local query log into 407 distinct queries. Near-duplicate
+   queries form one cluster, and each cluster goes to either dev (60%) or held-out (40%). The split
+   is 244 dev and 163 held-out. The group is the logged rerank setting: `off` (304 queries) or `on`
+   (103).
+2. `prep.ts` copies the user's index. `run.ts <label>` replays every query against the copy with the
+   checkout's code and keeps the top 10 per backend. It writes nothing to the real index or the log.
+3. `pair.ts grade --before A --after B --split S` asks the judge about every query whose answer
+   top-1 differs between the runs. The answer is the `off` list for group off and `on` for group on.
+   The judge sees the query and both notes and replies `{"winner": "A" | "B" | "tie"}`. It is asked
+   twice, with the notes swapped. Only the same note picked both times is a win; any other pair of
+   answers is a tie. Verdicts are cached per (query, note, note) pair.
+4. `pair.ts report` prints wins, losses and ties per group. It also prints the net wins per query
+   (win +1, loss −1, unchanged or tie 0) with a paired bootstrap 95% interval (`src/bench/gate.ts`).
+
+Changes are chosen on dev only. Held-out is measured at the end.
+
+**The judge check.** A pointwise judge (0–3 grade per note) came first and failed: its weighted
+kappa against blind reference labels peaked at 0.562 (`qwen3:30b` with thinking), below the 0.7
+bar. The duel judge was checked the same way. Two duel sets were drawn from dev queries whose
+top-1 differs between rerank off and on, or between bm25 and vector: tune and check, 40 duels
+each, no query in both. Claude Opus 5.5, in the session that built this stage, labelled them blind (first, second or
+tie) before seeing any judge verdict. These are model labels, not human ones.
+
+| Judge | Cohen κ tune / check | Direction tune / check |
+|---|---|---|
+| `qwen3:8b` | 0.052 / 0.035 | — |
+| `qwen3:30b` | 0.085 / 0.216 | — |
+| `qwen3:30b` + thinking | 0.361 / 0.518 | 16/17 · 17/19 |
+
+Without thinking, both models mostly answered by position. `qwen3:8b` picked A in both orders on
+46 of 80 duels, and `qwen3:30b` picked B on 55, so the two orders cancelled out into ties.
+Thinking removed that bias. Its remaining misses sit on the tie boundary: it often names a
+winner where the reference called a tie. Direction counts only the duels where both the judge and
+the reference named a winner, and gives how often they named the same note. No judge reached
+κ 0.7. The maintainer accepted direction ≥ 0.85 on both sets as the bar instead. Net wins are
+less sensitive than κ to errors that land on either side of a tie. The judge is
+`qwen3:30b` with thinking, about 36 s per duel (both orders) on an Apple M3 Max.
+
+**Result.** The rerank-off answer order (`rrfAnswerOrder` in `src/store.ts`, CHANGELOG
+Unreleased). Base and change are the same index copy, commits `7ac42cf` and this branch.
+
+| Split | Group | Queries | Changed | Win / loss / tie | Net per query [95%] |
+|---|---|---|---|---|---|
+| dev | off | 183 | 31 | 18 / 6 / 7 | 0.066 [0.016, 0.120] |
+| held-out | off | 121 | 17 | 8 / 1 / 8 | 0.058 [0.017, 0.107] |
+| held-out | on | 42 | 0 | — | — |
+
+Nine weightings were judged on dev. The chosen one was the best, and its neighbours scored 0.055
+to 0.060. The first version also counted Hangul words. It scored the same on held-out (18 changed,
+8 / 1 / 9, 0.058 [0.017, 0.107]) but lowered ko-vault `hybrid_r1` from 0.5630 to 0.5296.
+Counting Latin words only left the dev duels unchanged and ko-vault at its reference. So held-out
+was read twice, once per version. The second read was forced by the fixture gate, not chosen by
+held-out. Rerank-on answers were not changed: applying the same order before the reranker moved 6
+dev top-1s (0 / 1 / 5).
+
+## Stage 5 — daemon latency replay
+
+**What.** How long the HTTP daemon takes to answer the searches agents actually send, per path
+(rerank on / off) and per stage (`refresh`, `embed`, `vec`, `rerank`, …), for back-to-back calls
+(warm), calls after an idle gap (cold) and four calls at once (burst).
+
+**How.** `scripts/bench-replay.mjs` replays the structured searches of the daemon's query log
+(`queries-YYYY-MM.jsonl`). `prep` takes a `.backup` copy of the index with `llm_cache` emptied, APFS
+clones of the collections' notes and a config pointing at them; `run` starts the daemon built under
+a label on its own port with `X-QMD-No-Log: 1`, so neither the real index, the real daemon nor the
+query log is touched, and every run starts from the same index and an empty rerank cache. Stage
+times come from a load hook that reports each entry's `stages` with the request's id. Query text,
+note paths and results stay in the 0700 work directory; `report`, `diff` and `gate` print numbers
+and query ordinals only. `run --vs b,c` replays the same queries against several builds at once,
+one daemon each, sending every query to each build in turn, so load from other processes falls on
+all of them alike. `floor` times `LlamaCpp.rerank` alone on synthetic documents (documents ×
+tokens), and `floor --compare` scores each batch with and without the prefix reuse below.
+
+**Result.** Apple M3 Max 36 GB, macOS 26.6.2, Node v24.20.0, node-llama-cpp 3.22.3, base
+`7ac42cf` (2.9.0-ko.1). 124 logged searches from 2026-11-01 to 2026-12-03 (rerank on 65, off 59).
+Another session ran Ollama judges (qwen3:8b, then qwen3:30b) on the same GPU for all runs but the
+first row group, so their absolute times are inflated; compare builds within a paired run only. The
+first group was replayed after the judges finished (llama-server peaked at 167 % CPU during it, idle
+otherwise).
+
+| Run | Build | rerank on p50 / p90 | rerank stage p50 / p90 | rerank off p50 / p90 |
+|---|---|---|---|---|
+| warm, paired, 3 runs (median), GPU idle | base | 1466 / 2389 | 1399 / 2335 | 42 / 76 |
+| | + prefix reuse | 1195 / 1899 | 1152 / 1843 | 43 / 79 |
+| | + least-busy embed | 1247 / 1999 | 1189 / 1950 | 43 / 71 |
+| warm, paired, 3 runs (median) | base | 1725 / 3054 | 1667 / 2969 | 58 / 84 |
+| | + prefix reuse | 1479 / 2638 | 1410 / 2577 | 57 / 82 |
+| | + least-busy embed | 1467 / 2706 | 1425 / 2600 | 56 / 83 |
+| burst, paired, 2 runs | base | 2724 / 5124, 2 rerank timeouts | 2644 / 4588 | 123 / 356 (embed p90 300) |
+| | + both | 2339 / 4230, 0 timeouts | 2280 / 4096 | 122 / 216 (embed p90 182) |
+| cold 600 s, paired, 1 run, 6 per path | base | 2023 / 2907 | 1472 / 2193 | 401 / 921 |
+| | + both | 1477 / 3306 | 880 / 2356 | 204 / 681 |
+| | + both + `QMD_LLM_MLOCK=1` (reverted) | 2859 / 5042 | 2380 / 3454 | 516 / 1560 |
+
+Top-10 lists, order included, are identical for all 124 searches between base and the prefix
+reuse (warm, both replays) and between base and both changes (GPU idle). In burst the one changed top-1 is a search that hit the rerank deadline on base and
+was answered in RRF order; with the changes it was reranked in time.
+
+The target of a tenth of the logged latency (rerank on ≤ 300 / 950 ms, off ≤ 66 / 430 ms) is not
+reached. Rerank is about 93 % of a rerank-on search when warm, and what is left of it after the
+prefix reuse is decoding each document's own tokens: in a profile of one rerank call, 8 documents
+of 256 tokens took 524–762 ms with less than 3 ms of KV erasing, under the same GPU contention. A
+single document measured 14 ms earlier on a quieter GPU. The floor without contention, and
+therefore the adjusted rerank-on target, is not measured. The remaining lever is decoding several
+documents in one batch (multiple sequences per ranking context), which node-llama-cpp 3.22 does not
+expose for ranking contexts. Rerank off is inside its target when warm (43 / 71 ms with the GPU idle) and not when
+cold (204 / 681 ms), where embedding dominates; locking the model weights in RAM did not help and
+added 1.36 GB of footprint, so it was reverted.
+
+To reproduce:
+
+```sh
+node scripts/bench-replay.mjs prep                       # QMD_REPLAY_LOG_DIR / QMD_REPLAY_LIMIT_ROWS to pick logs
+node scripts/bench-replay.mjs build --label base         # on the base commit; again per change
+node scripts/bench-replay.mjs run --label base --vs new --mode warm --runs 3
+node scripts/bench-replay.mjs run --label base --vs new --mode cold --idle 600 --n 6
+node scripts/bench-replay.mjs report --labels base,new --mode warm
+node scripts/bench-replay.mjs diff --base base --new new
+node scripts/bench-replay.mjs floor --label new --compare
+```

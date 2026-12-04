@@ -4584,6 +4584,7 @@ function collectEnvironmentOverrides(activeModels: { embed: string; generate: st
   add("QMD_LLM_IDLE_TIMEOUT_MS", "ms of idle before models unload (0 = never); keeping them loaded holds their memory");
   add("QMD_LLM_LOAD_TIMEOUT_MS", "caps the model-load wait per stage (default 120000, 0 = wait forever); past it the stage is skipped");
   add("QMD_RERANK_CASCADE", "0/false/off/no disables head-first cascade rerank and scores all candidates at once");
+  add("QMD_RERANK_PREFIX_REUSE", "0/false/off/no makes the reranker re-evaluate the shared prompt prefix for every document (node-llama-cpp rankAll)");
   add("QMD_EXPAND_CONTEXT_SIZE", "overrides query expansion context size; larger values use more memory");
   add("QMD_RERANK_CONTEXT_SIZE", "overrides reranker context size; larger values use more memory");
   add("QMD_RERANK_MAX_DOC_TOKENS", "caps tokens per document sent to the reranker (default 256, 0 = no cap); lower is faster but scores less text");
