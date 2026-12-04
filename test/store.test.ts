@@ -3546,14 +3546,14 @@ describe("Reciprocal Rank Fusion", () => {
     const mk = (file: string, title: string, body: string, score: number): RankedResult => ({
       file, displayPath: file, title, body, score,
     });
-    const hub = mk("qmd://kb/weekly-retro.md", "주간 회고", "qmd daemon rerank 정리", 0.1);
-    const topic = mk("qmd://kb/qmd-daemon.md", "qmd daemon", "데몬을 띄운다", 0.08);
+    const hub = mk("qmd://notes/hub.md", "주간 회고", "qmd daemon rerank 정리", 0.1);
+    const topic = mk("qmd://notes/topic.md", "qmd daemon", "데몬을 띄운다", 0.08);
     expect(rrfAnswerOrder([hub, topic], "qmd daemon").map(r => r.file))
-      .toEqual(["qmd://kb/qmd-daemon.md", "qmd://kb/weekly-retro.md"]);
+      .toEqual(["qmd://notes/topic.md", "qmd://notes/hub.md"]);
     // A long body alone costs rank: equal titles, the shorter note leads.
-    const long = mk("qmd://kb/a.md", "노트", "x".repeat(200_000), 0.1);
-    const short = mk("qmd://kb/b.md", "노트", "x".repeat(500), 0.09);
-    expect(rrfAnswerOrder([long, short], "").map(r => r.file)).toEqual(["qmd://kb/b.md", "qmd://kb/a.md"]);
+    const long = mk("qmd://notes/a.md", "노트", "x".repeat(200_000), 0.1);
+    const short = mk("qmd://notes/b.md", "노트", "x".repeat(500), 0.09);
+    expect(rrfAnswerOrder([long, short], "").map(r => r.file)).toEqual(["qmd://notes/b.md", "qmd://notes/a.md"]);
   });
 
   test("rrfAnswerOrder counts only Latin query words, and not negated ones", () => {
