@@ -1,7 +1,9 @@
 import { describe, expect, test } from "vitest";
 import { buildGoldset, clusterQueries, splitClusters } from "../scripts/real/goldset.js";
 import { excerpt, gradeOf } from "../scripts/real/labels.js";
-import type { LogRow } from "../scripts/real/lib.js";
+import type { GoldQuery, LogRow } from "../scripts/real/lib.js";
+import type { RunFile } from "../scripts/real/run.js";
+import { combine, duelKey, outcome, top1Changes, verdictOf } from "../scripts/real/duels.js";
 
 const row = (query: string, extra: Partial<LogRow> = {}): LogRow => ({
   searches: [{ type: "lex", query }, { type: "vec", query }],
@@ -60,6 +62,54 @@ describe("judge excerpt", () => {
 
   test("a short note is returned whole", () => {
     expect(excerpt("just a line", "anything")).toBe("just a line");
+  });
+});
+
+describe("top-1 duels", () => {
+  const q = (id: string, group: "off" | "on") => ({ id, group }) as GoldQuery;
+  const run = (rows: Record<string, Partial<Record<"off" | "on", string[]>>>): RunFile => ({
+    label: "t", commit: "c", env: {},
+    rows: Object.fromEntries(Object.entries(rows).map(([id, l]) => [id, {
+      lists: Object.fromEntries(Object.entries(l).map(([b, files]) => [b, files!.map(file => ({ file, score: 1 }))])), ms: {},
+    }])),
+  });
+
+  test("only the same pick in both orders wins; anything else is a tie", () => {
+    expect(combine("A", "B")).toBe("x");
+    expect(combine("B", "A")).toBe("y");
+    expect(combine("A", "A")).toBe("tie"); // first-position bias
+    expect(combine("A", "tie")).toBe("tie");
+    expect(combine("tie", "tie")).toBe("tie");
+  });
+
+  test("reads the answer list of the query's group and skips a query either run lacks", () => {
+    const gold = [q("a", "off"), q("b", "on"), q("c", "off")];
+    const before = run({ a: { off: ["x", "y"], on: ["z"] }, b: { off: ["x"], on: ["p"] }, c: { off: ["x"] } });
+    const after = run({ a: { off: ["y", "x"], on: ["z"] }, b: { off: ["q"], on: ["p"] } });
+    expect(top1Changes(gold, before, after).map(c => [c.q.id, c.before, c.after])).toEqual([["a", "x", "y"], ["b", "p", "p"]]);
+  });
+
+  test("outcome: +1 new wins, -1 old wins, 0 tie or unchanged, a note beats an empty list", () => {
+    const c = (before?: string, after?: string) => ({ q: q("a", "off"), before, after });
+    const pick = (w: string) => () => w;
+    expect(outcome(c("x", "y"), pick("y"))).toBe(1);
+    expect(outcome(c("x", "y"), pick("x"))).toBe(-1);
+    expect(outcome(c("x", "y"), pick("tie"))).toBe(0);
+    expect(outcome(c("x", "x"), () => { throw new Error("unchanged top-1 must not be judged"); })).toBe(0);
+    expect(outcome(c(undefined, "y"), pick("tie"))).toBe(1);
+    expect(outcome(c("x", undefined), pick("tie"))).toBe(-1);
+  });
+
+  test("a duel's key does not depend on the order it was asked in", () => {
+    const x = { file: "qmd://a/x.md", hash: "1" }, y = { file: "qmd://a/y.md", hash: "2" };
+    expect(duelKey("q1", x, y)).toBe(duelKey("q1", y, x));
+    expect(duelKey("q1", x, y)).not.toBe(duelKey("q1", x, { ...y, hash: "3" }));
+  });
+
+  test("a reply without a valid winner has none", () => {
+    expect(verdictOf({ winner: "B" })).toBe("B");
+    expect(verdictOf({ winner: "C" })).toBeUndefined();
+    expect(verdictOf(null)).toBeUndefined();
   });
 });
 
