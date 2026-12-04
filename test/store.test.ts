@@ -75,6 +75,7 @@ import {
   getHybridRrfWeights,
   getStructuredRrfWeights,
   relaxedDocCoverage,
+  rrfAnswerOrder,
   rrfDocMultipliers,
   cascadeNeedsSecondBatch,
   rerankCascadeMargin,
@@ -3539,6 +3540,34 @@ describe("Reciprocal Rank Fusion", () => {
     const multipliers = rrfDocMultipliers([relaxedLex, vector], meta);
     expect(reciprocalRankFusion([relaxedLex, vector], weights, 60, multipliers)[0]!.file)
       .toBe("answer.md");
+  });
+
+  test("rrfAnswerOrder lifts the titled note over a hub that mentions every word", () => {
+    const mk = (file: string, title: string, body: string, score: number): RankedResult => ({
+      file, displayPath: file, title, body, score,
+    });
+    const hub = mk("qmd://notes/hub.md", "주간 회고", "qmd daemon rerank 정리", 0.1);
+    const topic = mk("qmd://notes/topic.md", "qmd daemon", "데몬을 띄운다", 0.08);
+    expect(rrfAnswerOrder([hub, topic], "qmd daemon").map(r => r.file))
+      .toEqual(["qmd://notes/topic.md", "qmd://notes/hub.md"]);
+    // A long body alone costs rank: equal titles, the shorter note leads.
+    const long = mk("qmd://notes/a.md", "노트", "x".repeat(200_000), 0.1);
+    const short = mk("qmd://notes/b.md", "노트", "x".repeat(500), 0.09);
+    expect(rrfAnswerOrder([long, short], "").map(r => r.file)).toEqual(["qmd://notes/b.md", "qmd://notes/a.md"]);
+  });
+
+  test("rrfAnswerOrder counts only Latin query words, and not negated ones", () => {
+    const mk = (file: string, title: string, score: number): RankedResult => ({
+      file, displayPath: file, title, body: "짧은 본문", score,
+    });
+    const order = [mk("a.md", "meeting", 0.1), mk("b.md", "memo", 0.099)];
+    expect(rrfAnswerOrder(order, "cards -memo").map(r => r.file)).toEqual(["a.md", "b.md"]);
+    // A Hangul word in a title is no evidence: paraphrased Korean questions share words by chance.
+    expect(rrfAnswerOrder([mk("a.md", "회의", 0.1), mk("b.md", "카드 노트", 0.099)], "카드 노트").map(r => r.file))
+      .toEqual(["a.md", "b.md"]);
+    // No lex words and an empty body still give finite scores in the fused order.
+    expect(rrfAnswerOrder([mk("a.md", "", 0.1), { ...mk("b.md", "", 0.05), body: "" }], "").map(r => r.file))
+      .toEqual(["a.md", "b.md"]);
   });
 
   test("cascade gate skips the tail only on a decisive top margin", () => {

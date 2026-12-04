@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Changes
+
+- Structured search without a reranker (`rerank: false`, or a rerank past its
+  deadline) no longer answers in raw RRF order. A long note that mentions
+  every query word used to beat the note about the topic. Each fused score is
+  now scaled up by how many Latin lex words (identifiers, product names) the
+  title or file name covers, less by the opening 600 characters, and down
+  gently for bodies past 2,000 characters. Hangul words do not count: on
+  ko-vault's paraphrased hard questions they lowered `hybrid_r1`. On real
+  logged queries, held out from tuning and judged blind in both orders by a
+  local model, the new top-1 won 8, lost 1 and tied 8 of the 17 it changed
+  (net 0.058 per query, 95% [0.017, 0.107]). ko-vault bench numbers are
+  unchanged.
+
 ## [2.9.0-ko.1] - 2026-11-24
 
 ### Upstream sync

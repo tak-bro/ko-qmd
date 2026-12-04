@@ -7612,6 +7612,44 @@ export function getStructuredRrfWeights(rankedListMeta: RankedListMeta[]): numbe
 }
 
 /**
+ * ko-qmd: the answer order when no reranker scores the candidates. RRF alone put a long hub note
+ * that mentions every query word ahead of the note about the topic: on real queries the reranker's
+ * pick sat at RRF rank 2-5 in most top-1 splits, with a title matching more of the query and a
+ * shorter body. So the fused score is scaled up by the lex words the title or file name covers, less
+ * by those the opening covers, and down, gently, past LENGTH_PIVOT_CHARS. Weights picked on the
+ * real-query dev split by blind two-order top-1 duels (scripts/real/pair.ts): title 1.0 / opening
+ * 0.25 / length 0.1 beat its neighbours, length 0.2 lost.
+ *
+ * Only Latin words (3+ chars: identifiers, product and repo names) count, never negated ones (`-x`).
+ * Counting Hangul words too, even whole ones, lowered ko-vault's paraphrased hard questions
+ * (hybrid_r1 0.5630 → 0.5074): a Korean sentence shares a word with a wrong note's opening by chance.
+ * Dropping them left the real-query dev duels exactly as they were.
+ */
+const TITLE_MATCH_WEIGHT = 1;
+const LEAD_MATCH_WEIGHT = 0.25;
+const LEAD_CHARS = 600;
+const LENGTH_PENALTY = 0.1;
+const LENGTH_PIVOT_CHARS = 2000;
+export function rrfAnswerOrder<T extends RankedResult>(candidates: readonly T[], lexQuery: string): T[] {
+  const words = lexQuery.split(/\s+/).filter(w => !w.startsWith("-"))
+    .flatMap(w => w.toLowerCase().match(COVERAGE_LATIN_RUN_PATTERN) ?? []).filter(w => w.length > 2);
+  const coverage = (text: string): number => {
+    const lower = text.toLowerCase();
+    return words.length === 0 ? 0 : words.filter(w => lower.includes(w)).length / words.length;
+  };
+  const prior = (c: T): number => {
+    const title = `${c.title} ${c.file.slice(c.file.lastIndexOf("/") + 1)}`;
+    const long = Math.max(0, Math.log(c.body.length / LENGTH_PIVOT_CHARS));
+    return (1 + TITLE_MATCH_WEIGHT * coverage(title) + LEAD_MATCH_WEIGHT * coverage(c.body.slice(0, LEAD_CHARS)))
+      / (1 + LENGTH_PENALTY * long);
+  };
+  return candidates
+    .map(c => ({ c, s: c.score * prior(c) }))
+    .sort((a, b) => b.s - a.s)
+    .map(e => e.c);
+}
+
+/**
  * How much of the blended score the retrieval position is worth. The reranker
  * decides; position only separates documents it scores alike.
  */
@@ -8541,9 +8579,10 @@ export async function structuredSearch(
   signal?.throwIfAborted();
 
   if (reranked === null) {
-    // Skip LLM reranking — return candidates scored by RRF only
+    // Skip LLM reranking — return candidates in RRF answer order
     const seenFiles = new Set<string>();
-    const rrfResults = candidates
+    const lexQuery = searches.filter(s => s.type === 'lex').map(s => s.query).join(" ");
+    const rrfResults = rrfAnswerOrder(candidates, lexQuery)
       .map((cand, i) => {
         const chunkInfo = docChunkMap.get(cand.file);
         const bestIdx = chunkInfo?.bestIdx ?? 0;
