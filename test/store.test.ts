@@ -3542,23 +3542,29 @@ describe("Reciprocal Rank Fusion", () => {
       .toBe("answer.md");
   });
 
-  test("rrfAnswerOrder lifts the titled note over a long hub that mentions every word", () => {
+  test("rrfAnswerOrder lifts the titled note over a hub that mentions every word", () => {
     const mk = (file: string, title: string, body: string, score: number): RankedResult => ({
       file, displayPath: file, title, body, score,
     });
-    const hub = mk("qmd://kb/weekly-retro.md", "주간 회고", "카드 노트 연결 그물 ".repeat(2000), 0.1);
-    const topic = mk("qmd://kb/card-notes.md", "카드 노트 연결", "카드 노트를 쌓고 연결한다", 0.08);
-    expect(rrfAnswerOrder([hub, topic], "카드 노트 연결").map(r => r.file))
-      .toEqual(["qmd://kb/card-notes.md", "qmd://kb/weekly-retro.md"]);
+    const hub = mk("qmd://kb/weekly-retro.md", "주간 회고", "qmd daemon rerank 정리", 0.1);
+    const topic = mk("qmd://kb/qmd-daemon.md", "qmd daemon", "데몬을 띄운다", 0.08);
+    expect(rrfAnswerOrder([hub, topic], "qmd daemon").map(r => r.file))
+      .toEqual(["qmd://kb/qmd-daemon.md", "qmd://kb/weekly-retro.md"]);
+    // A long body alone costs rank: equal titles, the shorter note leads.
+    const long = mk("qmd://kb/a.md", "노트", "x".repeat(200_000), 0.1);
+    const short = mk("qmd://kb/b.md", "노트", "x".repeat(500), 0.09);
+    expect(rrfAnswerOrder([long, short], "").map(r => r.file)).toEqual(["qmd://kb/b.md", "qmd://kb/a.md"]);
   });
 
-  test("rrfAnswerOrder keeps the fused order when nothing tells the notes apart", () => {
+  test("rrfAnswerOrder counts only Latin query words, and not negated ones", () => {
     const mk = (file: string, title: string, score: number): RankedResult => ({
       file, displayPath: file, title, body: "짧은 본문", score,
     });
-    const order = [mk("a.md", "회의", 0.1), mk("b.md", "메모", 0.099)];
-    // A negated word is not a query word: matching it in a title earns nothing.
-    expect(rrfAnswerOrder(order, "카드 -메모").map(r => r.file)).toEqual(["a.md", "b.md"]);
+    const order = [mk("a.md", "meeting", 0.1), mk("b.md", "memo", 0.099)];
+    expect(rrfAnswerOrder(order, "cards -memo").map(r => r.file)).toEqual(["a.md", "b.md"]);
+    // A Hangul word in a title is no evidence: paraphrased Korean questions share words by chance.
+    expect(rrfAnswerOrder([mk("a.md", "회의", 0.1), mk("b.md", "카드 노트", 0.099)], "카드 노트").map(r => r.file))
+      .toEqual(["a.md", "b.md"]);
     // No lex words and an empty body still give finite scores in the fused order.
     expect(rrfAnswerOrder([mk("a.md", "", 0.1), { ...mk("b.md", "", 0.05), body: "" }], "").map(r => r.file))
       .toEqual(["a.md", "b.md"]);
