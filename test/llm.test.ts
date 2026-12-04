@@ -1311,6 +1311,125 @@ describe("LlamaCpp rerank doc token cap (QMD_RERANK_MAX_DOC_TOKENS)", () => {
   });
 });
 
+describe("LlamaCpp rerank prefix reuse (QMD_RERANK_PREFIX_REUSE)", () => {
+  const codes = (text: string) => Array.from(text, (ch) => ch.charCodeAt(0));
+  const hash = (tokens: number[]) => tokens.reduce((h, t) => (h * 31 + t) % 1_000_003, 7) / 1_000_003;
+
+  // A ranking context with the node-llama-cpp internals rerank uses. Its score is a function of
+  // every token the sequence holds, as the reranker's last-token pooling sees the whole prompt:
+  // a reused prefix scores the same as rankAll only if the held tokens equal the full input.
+  const fakeRankingContext = () => {
+    let held: number[] = [];
+    const evaluated: number[][] = [];
+    const evaluationInput = (query: number[], document: number[]) => [1, 2, 3, ...query, 4, ...document, 5];
+    const context = {
+      contextSize: 4096,
+      model: { tokenize: (text: string) => codes(text) },
+      _currentArchRankingAlreadyNormalized: true,
+      _getEvaluationInput: evaluationInput,
+      _sequence: {
+        get contextTokens() { return held.slice(); },
+        get nextTokenIndex() { return held.length; },
+        eraseContextTokenRanges: async (ranges: { start: number; end: number }[]) => {
+          for (const { start, end } of ranges) held.splice(start, end - start);
+        },
+        evaluate: async function* (tokens: number[]) {
+          evaluated.push(tokens);
+          held = [...held, ...tokens];
+          yield 0;
+        },
+      },
+      _llamaContext: { _ctx: { getEmbedding: () => new Float64Array([hash(held)]) } },
+      rankAll: vi.fn(async (query: string, docs: string[]) => docs.map((d) => hash(evaluationInput(codes(query), codes(d))))),
+    };
+    return { context, evaluated, expected: (query: string, doc: string) => hash(evaluationInput(codes(query), codes(doc))) };
+  };
+
+  type RankingContextStub = { rankAll: (query: string, docs: string[]) => Promise<number[]> };
+  const llmWith = (context: RankingContextStub) => {
+    const llm = new LlamaCpp({}) as any; // any: stubs private members
+    llm._ciMode = false;
+    llm.touchActivity = vi.fn();
+    llm.ensureRerankContexts = vi.fn().mockResolvedValue([context]);
+    llm.ensureRerankModel = vi.fn().mockResolvedValue({
+      tokenize: (text: string) => Array.from(text),
+      detokenize: (tokens: string[]) => tokens.join(""),
+    });
+    return llm;
+  };
+  const scores = (result: RerankResult) => Object.fromEntries(result.results.map((r) => [r.file, r.score]));
+
+  test("rerank prefix: every score equals rankAll's, and later documents skip the shared prefix", async () => {
+    const { context, evaluated, expected } = fakeRankingContext();
+    const llm = llmWith(context);
+
+    const result = await llm.rerank("qq", [{ file: "a", text: "alpha" }, { file: "b", text: "beta" }, { file: "c", text: "gamma" }]);
+
+    expect(scores(result)).toEqual({ a: expected("qq", "alpha"), b: expected("qq", "beta"), c: expected("qq", "gamma") });
+    expect(context.rankAll).not.toHaveBeenCalled();
+    // The first document pays for template + query; the others for their own tokens and the suffix.
+    expect(evaluated.map((tokens) => tokens.length)).toEqual([3 + 2 + 1 + 5 + 1, 4 + 1, 5 + 1]);
+  });
+
+  test("rerank prefix: a new query re-evaluates from the first token where it differs", async () => {
+    const { context, evaluated, expected } = fakeRankingContext();
+    const llm = llmWith(context);
+
+    await llm.rerank("qq", [{ file: "a", text: "alpha" }]);
+    const result = await llm.rerank("qz", [{ file: "a", text: "alpha" }, { file: "b", text: "beta" }]);
+
+    expect(scores(result)).toEqual({ a: expected("qz", "alpha"), b: expected("qz", "beta") });
+    // Template head and the query's shared first token stay; "z", the separator, the document and the suffix are new.
+    expect(evaluated[1]).toEqual([...codes("z"), 4, ...codes("alpha"), 5]);
+  });
+
+  test("rerank prefix: a document equal to the held input still evaluates its last token", async () => {
+    const { context, evaluated, expected } = fakeRankingContext();
+    const llm = llmWith(context);
+
+    const first = await llm.rerank("q", [{ file: "a", text: "abc" }]);
+    const again = await llm.rerank("q", [{ file: "a", text: "abc" }]);
+
+    expect(scores(again)).toEqual(scores(first));
+    expect(scores(again)).toEqual({ a: expected("q", "abc") });
+    expect(evaluated[1]).toEqual([5]);
+  });
+
+  test("rerank prefix: overlapping calls on one context keep their own queries", async () => {
+    const { context, expected } = fakeRankingContext();
+    const llm = llmWith(context);
+
+    const [one, two] = await Promise.all([
+      llm.rerank("first", [{ file: "a", text: "alpha" }, { file: "b", text: "beta" }]),
+      llm.rerank("second", [{ file: "a", text: "alpha" }, { file: "b", text: "beta" }]),
+    ]);
+
+    expect(scores(one)).toEqual({ a: expected("first", "alpha"), b: expected("first", "beta") });
+    expect(scores(two)).toEqual({ a: expected("second", "alpha"), b: expected("second", "beta") });
+  });
+
+  test.each(["0", "false", "off", "no"])("rerank prefix: QMD_RERANK_PREFIX_REUSE=%s scores with rankAll", async (value) => {
+    const prev = process.env.QMD_RERANK_PREFIX_REUSE;
+    process.env.QMD_RERANK_PREFIX_REUSE = value;
+    try {
+      const { context, evaluated } = fakeRankingContext();
+      await llmWith(context).rerank("q", [{ file: "a", text: "alpha" }]);
+      expect(context.rankAll).toHaveBeenCalledWith("q", ["alpha"]);
+      expect(evaluated).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.QMD_RERANK_PREFIX_REUSE;
+      else process.env.QMD_RERANK_PREFIX_REUSE = prev;
+    }
+  });
+
+  test("rerank prefix: a context without the internals scores with rankAll", async () => {
+    const rankAll = vi.fn(async (_query: string, docs: string[]) => docs.map(() => 0.5));
+    const result = await llmWith({ rankAll }).rerank("q", [{ file: "a", text: "alpha" }]);
+    expect(rankAll).toHaveBeenCalledWith("q", ["alpha"]);
+    expect(scores(result)).toEqual({ a: 0.5 });
+  });
+});
+
 describe("LlamaCpp rerank deduping", () => {
   test("deduplicates identical document texts before scoring", async () => {
     const llm = new LlamaCpp({}) as any;

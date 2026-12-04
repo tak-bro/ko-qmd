@@ -4,6 +4,12 @@
 
 ### Performance
 
+- Rerank no longer re-evaluates the prompt template and the query for every
+  document. Each document keeps the tokens it shares with what the ranking
+  sequence already holds and evaluates only the rest. Warm replay of 124
+  logged searches: rerank-on p50 1725 → 1479 ms, p90 3054 → 2638 ms, top-10
+  identical for all 124. `QMD_RERANK_PREFIX_REUSE=0` restores node-llama-cpp's
+  `rankAll`. Conditions in `docs/eval/README.md` (Stage 4).
 - `scripts/bench-replay.mjs` replays the daemon's query log against an
   isolated index copy and reports latency per path and stage (warm, cold,
   burst, paired builds), plus the reranker's inference floor.
