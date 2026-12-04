@@ -7,8 +7,8 @@
 - Rerank no longer re-evaluates the prompt template and the query for every
   document. Each document keeps the tokens it shares with what the ranking
   sequence already holds and evaluates only the rest. Warm replay of 124
-  logged searches: rerank-on p50 1725 → 1479 ms, p90 3054 → 2638 ms, top-10
-  identical for all 124. `QMD_RERANK_PREFIX_REUSE=0` restores node-llama-cpp's
+  logged searches with the GPU idle: rerank-on p50 1466 → 1195 ms, p90
+  2389 → 1899 ms, top-10 identical for all 124. `QMD_RERANK_PREFIX_REUSE=0` restores node-llama-cpp's
   `rankAll`. Conditions in `docs/eval/README.md` (Stage 4).
 - Overlapping searches embed on different contexts. Each embedding went to the
   first context, so concurrent queries queued there. Burst replay (four at
