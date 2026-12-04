@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.9.0-ko.2] - 2026-12-04
+
 ### Changes
 
 - Structured search without a reranker (`rerank: false`, or a rerank past its
