@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Performance
+
+- `scripts/bench-replay.mjs` replays the daemon's query log against an
+  isolated index copy and reports latency per path and stage (warm, cold,
+  burst, paired builds), plus the reranker's inference floor.
+
 ## [2.9.0-ko.1] - 2026-11-24
 
 ### Upstream sync
