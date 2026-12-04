@@ -1165,6 +1165,100 @@ function lifecycleFor(llm: LlamaCpp): LlmResourceLifecycle {
   return lifecycle;
 }
 
+/**
+ * QMD_RERANK_PREFIX_REUSE=0 (or false/off/no) scores every document with
+ * node-llama-cpp's rankAll; anything else (including unset) reuses the shared
+ * prompt prefix. Kill switch for measurement and operations.
+ */
+export function isRerankPrefixReuseEnabled(): boolean {
+  const raw = process.env.QMD_RERANK_PREFIX_REUSE?.trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
+}
+
+/**
+ * The node-llama-cpp 3.22 internals of LlamaRankingContext that rankAll itself
+ * runs on (`_getEvaluationInput`, `_evaluateRankingForInput`). Not public API:
+ * checked at runtime, and a context without them falls back to rankAll.
+ */
+type RankingContextInternals = {
+  model: { tokenize(text: string, specialTokens?: boolean, options?: "trimLeadingSpace"): LlamaToken[] };
+  contextSize: number;
+  _sequence: {
+    readonly contextTokens: LlamaToken[];
+    readonly nextTokenIndex: number;
+    eraseContextTokenRanges(ranges: { start: number; end: number }[]): Promise<void>;
+    evaluate(tokens: LlamaToken[], options: { _noSampling: true }): AsyncIterable<unknown>;
+  };
+  _llamaContext: { _ctx: { getEmbedding(inputTokensLength: number, maxVectorSize?: number): Float64Array } };
+  _getEvaluationInput(query: LlamaToken[], document: LlamaToken[]): LlamaToken[];
+  readonly _currentArchRankingAlreadyNormalized: boolean;
+};
+
+type RankAllContext = { rankAll(query: string, documents: string[]): Promise<number[]> };
+
+function rankingInternals(context: RankAllContext): RankingContextInternals | null {
+  const c = context as RankAllContext & Partial<RankingContextInternals>;
+  return typeof c._getEvaluationInput === "function"
+    && typeof c._sequence?.evaluate === "function"
+    && typeof c._sequence?.eraseContextTokenRanges === "function"
+    && typeof c._llamaContext?._ctx?.getEmbedding === "function"
+    && typeof c.model?.tokenize === "function"
+    ? c as RankingContextInternals
+    : null;
+}
+
+/** One batch at a time per context: a batch leaves its prefix in the sequence for the next. */
+const rankingContextQueues = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * rankAll's scores without re-evaluating what documents share. rankAll erases
+ * the sequence and evaluates template + query + document for every document,
+ * so the fixed prompt (~350 tokens for Qwen3-Reranker) dominates each
+ * document's cost. Here each input keeps the tokens it shares with what the
+ * sequence already holds (the template head always, the query too within a
+ * query), erases the rest, and evaluates only the remainder. The input is
+ * rankAll's own (`_getEvaluationInput`) and the score is read the same way
+ * (the ranking context pools the last token), so a score differs only by
+ * floating-point batch effects.
+ */
+async function rankAllReusingPrefix(context: RankAllContext, query: string, documents: string[]): Promise<number[]> {
+  const c = isRerankPrefixReuseEnabled() ? rankingInternals(context) : null;
+  if (!c) return context.rankAll(query, documents);
+
+  const run = async (): Promise<number[]> => {
+    const tokenize = (text: string) => c.model.tokenize(text, false, "trimLeadingSpace");
+    const queryTokens = tokenize(query);
+    const inputs = documents.map((document) => c._getEvaluationInput(queryTokens, tokenize(document)));
+    const longest = inputs.reduce((max, input) => Math.max(max, input.length), 0);
+    if (longest >= c.contextSize) {
+      throw new Error("The input lengths of some of the given documents exceed the context size. " +
+        `Try to increase the context size to at least ${longest + 1} or use another model that supports longer contexts.`);
+    }
+    const scores: number[] = [];
+    for (const input of inputs) {
+      if (input.length === 0) { scores.push(0); continue; }
+      const held = c._sequence.contextTokens;
+      let keep = 0;
+      while (keep < held.length && keep < input.length && held[keep] === input[keep]) keep++;
+      // The last token must be evaluated: its output is the score.
+      keep = Math.min(keep, input.length - 1);
+      if (keep < c._sequence.nextTokenIndex) {
+        await c._sequence.eraseContextTokenRanges([{ start: keep, end: c._sequence.nextTokenIndex }]);
+      }
+      const remainder = input.slice(keep);
+      for await (const _ of c._sequence.evaluate(remainder, { _noSampling: true })) break;
+      const embedding = c._llamaContext._ctx.getEmbedding(remainder.length, 1);
+      const value = embedding.length === 0 ? 0 : embedding[0]!;
+      scores.push(c._currentArchRankingAlreadyNormalized ? value : 1 / (1 + Math.exp(-value)));
+    }
+    return scores;
+  };
+  const previous = rankingContextQueues.get(context) ?? Promise.resolve();
+  const current = previous.then(run, run);
+  rankingContextQueues.set(context, current.catch(() => undefined));
+  return current;
+}
+
 export class LlamaCpp implements LLM {
   private readonly _ciMode = !!process.env.CI;
   private llama: Llama | null = null;
@@ -1174,6 +1268,8 @@ export class LlamaCpp implements LLM {
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
+  /** Embedding calls in flight per context; embedBatch hands new work to the least busy. */
+  private readonly embedContextLoad = new WeakMap<LlamaEmbeddingContext, number>();
 
   private embedModelUri: string;
   private readonly remoteEmbedder?: RemoteEmbedder;
@@ -2001,24 +2097,37 @@ export class LlamaCpp implements LLM {
       const chunks = Array.from({ length: n }, (_, i) =>
         texts.slice(i * chunkSize, (i + 1) * chunkSize)
       );
+      // Least busy context first. A query embeds one text, so taking contexts in
+      // index order sent every overlapping query to contexts[0], where they queued
+      // while the other contexts sat idle. Ties keep index order.
+      const byLoad = contexts
+        .map((ctx, i) => ({ ctx, i, load: this.embedContextLoad.get(ctx) ?? 0 }))
+        .sort((a, b) => a.load - b.load || a.i - b.i)
+        .map(({ ctx }) => ctx);
 
       const chunkResults = await Promise.all(
         chunks.map(async (chunk, i) => {
-          const ctx = contexts[i]!;
+          const ctx = byLoad[i]!;
           const results: (EmbeddingResult | null)[] = [];
-          for (const text of chunk) {
-            try {
-              const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
-              if (truncated) {
-                console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
+          if (chunk.length === 0) return results;
+          this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 0) + 1);
+          try {
+            for (const text of chunk) {
+              try {
+                const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+                if (truncated) {
+                  console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
+                }
+                const embedding = await ctx.getEmbeddingFor(safeText);
+                this.touchActivity();
+                results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+              } catch (err) {
+                console.error("Embedding error for text:", err);
+                results.push(null);
               }
-              const embedding = await ctx.getEmbeddingFor(safeText);
-              this.touchActivity();
-              results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
-            } catch (err) {
-              console.error("Embedding error for text:", err);
-              results.push(null);
             }
+          } finally {
+            this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 1) - 1);
           }
           return results;
         })
@@ -2287,7 +2396,7 @@ export class LlamaCpp implements LLM {
     ).filter(chunk => chunk.length > 0);
 
     const allScores = await Promise.all(
-      chunks.map((chunk, i) => activeContexts[i]!.rankAll(query, chunk))
+      chunks.map((chunk, i) => rankAllReusingPrefix(activeContexts[i]!, query, chunk))
     );
 
     // Reassemble scores in original order and sort
