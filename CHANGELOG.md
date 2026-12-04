@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changes
+
+- Structured search without a reranker (`rerank: false`, or a rerank past its
+  deadline) no longer answers in raw RRF order. A long note that mentions
+  every query word used to beat the note about the topic. Each fused score is
+  now scaled up by how many lex words the title or file name covers, less by
+  the opening 600 characters, and down gently for bodies past 2,000
+  characters. On real logged queries (dev split, blind two-order top-1 duels
+  judged by a local model) the new top-1 won 18, lost 6 and tied 7 of the 31
+  it changed.
+
 ## [2.9.0-ko.1] - 2026-11-24
 
 ### Upstream sync
