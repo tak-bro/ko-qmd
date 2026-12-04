@@ -19,7 +19,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { pairedBootstrap } from "../../src/bench/gate.js";
 import { readJson, readJsonl, realPath, type GoldQuery } from "./lib.js";
-import { buildPool, kappaLines, labelPath, pairText, type Label } from "./labels.js";
+import { buildPool, kappaLines, labelPath, pairText, setPath, type Label } from "./labels.js";
 import type { Backend, RunFile } from "./run.js";
 
 const argv = process.argv.slice(2);
@@ -83,14 +83,17 @@ function summary(label: string, os: Outcome[], minGrade: number): void {
   }
 }
 
+/** Kappa on every contrast set present (tune, then the held-back v). Absent before the kappa step: the rates are still worth reading. */
+const printKappa = () => { for (const set of ["", "v"]) if (existsSync(setPath("contrast", set))) console.log(kappaLines(judge, set)); };
+
 const runLabel = flag("run");
 const beforeLabel = flag("before"), afterLabel = flag("after");
 if (runLabel) {
-  if (existsSync(realPath("contrast.json"))) console.log(kappaLines(judge)); // absent before the kappa step: the rates are still worth reading
+  printKappa();
   for (const minGrade of [3, 2]) summary(runLabel, outcomes(loadRun(runLabel), minGrade), minGrade);
 } else if (beforeLabel && afterLabel) {
   const before = loadRun(beforeLabel), after = loadRun(afterLabel);
-  if (split === "dev" && existsSync(realPath("contrast.json"))) console.log(kappaLines(judge));
+  if (split === "dev") printKappa();
   for (const minGrade of [3, 2]) {
     const b = new Map(outcomes(before, minGrade).map(o => [o.q.id, o]));
     const a = outcomes(after, minGrade);

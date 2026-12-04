@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { buildGoldset, clusterQueries, splitClusters } from "../scripts/real/goldset.js";
-import { excerpt } from "../scripts/real/labels.js";
+import { excerpt, gradeOf } from "../scripts/real/labels.js";
 import type { LogRow } from "../scripts/real/lib.js";
 
 const row = (query: string, extra: Partial<LogRow> = {}): LogRow => ({
@@ -60,5 +60,20 @@ describe("judge excerpt", () => {
 
   test("a short note is returned whole", () => {
     expect(excerpt("just a line", "anything")).toBe("just a line");
+  });
+});
+
+describe("judge reply grade", () => {
+  test("takes an integer grade 0-3", () => {
+    expect(gradeOf({ grade: 0 })).toBe(0);
+    expect(gradeOf({ grade: 3 })).toBe(3);
+  });
+
+  test("a reply without a valid grade has none", () => {
+    expect(gradeOf({ grade: 4 })).toBeUndefined();
+    expect(gradeOf({ grade: 1.5 })).toBeUndefined();
+    expect(gradeOf({ grade: "2" })).toBeUndefined();
+    expect(gradeOf({})).toBeUndefined();
+    expect(gradeOf(null)).toBeUndefined();
   });
 });

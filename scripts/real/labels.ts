@@ -4,6 +4,7 @@
  * See judge.ts for how pairs are labelled and report.ts for how labels become numbers.
  */
 
+import { createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { cohenKappa, weightedKappa } from "../../src/bench/judge-metrics.js";
@@ -17,20 +18,32 @@ const POOL_DEPTH = 10;
 export const RUBRIC = [
   "너는 개인 지식 베이스 검색의 관련도 평가자다. 질의를 친 사람(개발자나 그 에이전트)이 예전 노트를 찾고 있다.",
   "노트 하나를 보고 질의에 대한 관련도를 0~3 으로 매긴다. 다른 노트는 보지 않는다.",
+  "검색 결과 노트는 대부분 0 이나 1 이다. 2 는 드물고 3 은 더 드물다.",
   "",
-  "3 = 이 노트의 중심 내용이 질의가 찾는 바로 그 대상이다(같은 기능·결정·문제·제품). 먼저 열어야 할 노트.",
-  "    질의가 제품이나 저장소와 기능을 함께 말하면 둘 다 맞아야 3 이다.",
-  "2 = 질의 대상의 일부나 이웃을 실질적으로 다룬다. 답의 일부나 중요한 단서를 준다(같은 기능의 다른 면, 다른 제품의 같은 문제).",
-  "1 = 같은 제품이나 같은 분야 낱말을 쓰지만 다른 기능·주제다. 질의에 답하지 못한다.",
-  "0 = 관련이 없다.",
+  "먼저 질의가 찾는 대상(기능·결정·문제·도구 하나)을 정한다. 질의가 제품이나 저장소 이름을 말하면 그 이름도 대상의 일부다.",
+  "그다음 아래 순서대로 보고, 처음 맞는 줄의 점수를 준다.",
   "",
-  "질의 낱말이 노트에 나온다는 사실만으로 2 이상을 주지 않는다. 노트 목록·주간 회고·색인처럼 제목만 나열한 글은, 질의 대상을 실제로 설명하지 않으면 최대 1 이다.",
+  "1. 노트가 여러 주제를 나열한 글이다(주간 회고, compound·friction 보고, 노트 목록, 색인, 계획 지도·MOC, 개념 묶음 페이지).",
+  "   질의 대상이 그 안에 나오면 1, 아니면 0. 이런 글에는 2 나 3 을 주지 않는다.",
+  "2. 노트의 중심 주제(제목과 첫 단락)가 바로 그 대상이다. 제품과 기능이 둘 다 맞는다. → 3",
+  "3. 중심 주제는 다르지만, 본문의 한 절 이상이 그 대상을 직접 설명해 질의의 답 일부가 된다. → 2",
+  "   낱말이 한두 번 지나가듯 나오는 것은 여기에 들지 않는다.",
+  "4. 같은 제품의 다른 기능이거나, 다른 제품의 비슷한 주제거나, 질의 낱말 일부만 겹친다. → 1",
+  "5. 그 밖에는 0.",
+  "",
+  "질의 낱말이 노트에 나온다는 사실만으로 1 을 넘지 않는다. 같은 제품이라는 사실만으로도 1 을 넘지 않는다.",
   "한국어와 영어 표현이 달라도 가리키는 대상이 같으면 같은 것으로 본다.",
   "",
   '응답은 JSON 하나다: {"grade": 0~3}.',
 ].join("\n");
 
 export const SCHEMA = { type: "object", properties: { grade: { type: "integer", minimum: 0, maximum: 3 } }, required: ["grade"] };
+
+/** The 0-3 grade in a judge reply, or undefined when the reply has none: a missing grade is left unlabeled, never made up. */
+export function gradeOf(reply: unknown): number | undefined {
+  const g = (reply as { grade?: unknown } | null)?.grade;
+  return Number.isInteger(g) && (g as number) >= 0 && (g as number) <= 3 ? g as number : undefined;
+}
 
 export interface Label { judge: string; qid: string; file: string; hash: string; grade: number }
 
@@ -87,16 +100,21 @@ export function buildPool(gold: readonly GoldQuery[]): { q: GoldQuery; file: str
   });
 }
 
-export const labelPath = (judge: string): string => realPath(`labels.${judge.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+/** Short hash of the rubric: a rubric edit starts a new label file instead of mixing grades from two rubrics. */
+export const RUBRIC_ID = createHash("sha256").update(RUBRIC).digest("hex").slice(0, 8);
+export const labelPath = (judge: string, rubric = RUBRIC_ID): string => realPath(`labels.${judge.replace(/[^A-Za-z0-9._-]/g, "_")}.${rubric}.jsonl`);
+
+/** A contrast set: REAL_DIR/sample[-set].json + contrast[-set].json. "" is the tuning set, "v" the held-back check. */
+export const setPath = (kind: "sample" | "contrast", set = ""): string => realPath(`${kind}${set ? `-${set}` : ""}.json`);
 
 
 export interface KappaReport { pairs: number; weighted: number; cohen: number; exact: number; confusion: number[][] }
 
-/** Judge vs REAL_DIR/contrast.json on REAL_DIR/sample.json (dev pairs only). */
-export function kappaReport(judge: string): KappaReport {
-  const sampleRows = readJson<{ id: string; qid: string; file: string; hash: string }[]>(realPath("sample.json"));
-  const contrast = readJson<Record<string, number>>(realPath("contrast.json"));
-  const labels = new Map(readJsonl<Label>(labelPath(judge)).map(l => [`${l.qid}|${l.file}|${l.hash}`, l.grade]));
+/** Judge vs a contrast set's labels on its sample (dev pairs only). */
+export function kappaReport(judge: string, set = "", rubric = RUBRIC_ID): KappaReport {
+  const sampleRows = readJson<{ id: string; qid: string; file: string; hash: string }[]>(setPath("sample", set));
+  const contrast = readJson<Record<string, number>>(setPath("contrast", set));
+  const labels = new Map(readJsonl<Label>(labelPath(judge, rubric)).map(l => [`${l.qid}|${l.file}|${l.hash}`, l.grade]));
   const a: number[] = [], b: number[] = [];
   for (const s of sampleRows) {
     const g = labels.get(`${s.qid}|${s.file}|${s.hash}`);
@@ -112,13 +130,13 @@ export function kappaReport(judge: string): KappaReport {
   };
 }
 
-export function kappaLines(judge: string): string {
-  const k = kappaReport(judge);
+export function kappaLines(judge: string, set = "", rubric = RUBRIC_ID): string {
+  const k = kappaReport(judge, set, rubric);
   const c3 = k.confusion[3]!.reduce((s, x) => s + x, 0);
   const j3 = k.confusion.reduce((s, r) => s + r[3]!, 0);
   const agree3 = k.confusion.reduce((s, r, i) => s + r.reduce((t, x, j) => t + ((i === 3) === (j === 3) ? x : 0), 0), 0) / k.pairs;
   return [
-    `KAPPA judge=${judge} pairs=${k.pairs} weighted=${k.weighted.toFixed(3)} cohen=${k.cohen.toFixed(3)} exact=${k.exact.toFixed(3)}`,
+    `KAPPA judge=${judge} rubric=${rubric} set=${set || "tune"} pairs=${k.pairs} weighted=${k.weighted.toFixed(3)} cohen=${k.cohen.toFixed(3)} exact=${k.exact.toFixed(3)}`,
     "confusion (rows contrast 0-3, columns judge 0-3)",
     ...k.confusion.map(r => r.join(" ")),
     `grade-3 agreement=${agree3.toFixed(3)} contrast3=${c3} judge3=${j3}`,
