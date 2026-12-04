@@ -1268,6 +1268,8 @@ export class LlamaCpp implements LLM {
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
+  /** Embedding calls in flight per context; embedBatch hands new work to the least busy. */
+  private readonly embedContextLoad = new WeakMap<LlamaEmbeddingContext, number>();
 
   private embedModelUri: string;
   private readonly remoteEmbedder?: RemoteEmbedder;
@@ -2095,24 +2097,37 @@ export class LlamaCpp implements LLM {
       const chunks = Array.from({ length: n }, (_, i) =>
         texts.slice(i * chunkSize, (i + 1) * chunkSize)
       );
+      // Least busy context first. A query embeds one text, so taking contexts in
+      // index order sent every overlapping query to contexts[0], where they queued
+      // while the other contexts sat idle. Ties keep index order.
+      const byLoad = contexts
+        .map((ctx, i) => ({ ctx, i, load: this.embedContextLoad.get(ctx) ?? 0 }))
+        .sort((a, b) => a.load - b.load || a.i - b.i)
+        .map(({ ctx }) => ctx);
 
       const chunkResults = await Promise.all(
         chunks.map(async (chunk, i) => {
-          const ctx = contexts[i]!;
+          const ctx = byLoad[i]!;
           const results: (EmbeddingResult | null)[] = [];
-          for (const text of chunk) {
-            try {
-              const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
-              if (truncated) {
-                console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
+          if (chunk.length === 0) return results;
+          this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 0) + 1);
+          try {
+            for (const text of chunk) {
+              try {
+                const { text: safeText, truncated, limit } = await this.truncateToContextSize(text);
+                if (truncated) {
+                  console.warn(`⚠ Batch text truncated to fit embedding context (${limit} tokens)`);
+                }
+                const embedding = await ctx.getEmbeddingFor(safeText);
+                this.touchActivity();
+                results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+              } catch (err) {
+                console.error("Embedding error for text:", err);
+                results.push(null);
               }
-              const embedding = await ctx.getEmbeddingFor(safeText);
-              this.touchActivity();
-              results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
-            } catch (err) {
-              console.error("Embedding error for text:", err);
-              results.push(null);
             }
+          } finally {
+            this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 1) - 1);
           }
           return results;
         })

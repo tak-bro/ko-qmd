@@ -1311,6 +1311,69 @@ describe("LlamaCpp rerank doc token cap (QMD_RERANK_MAX_DOC_TOKENS)", () => {
   });
 });
 
+describe("LlamaCpp embedding context assignment", () => {
+  // Contexts whose getEmbeddingFor waits until released, so calls overlap the way concurrent queries do.
+  const fakeEmbedContexts = (count: number) => {
+    const pending: (() => void)[] = [];
+    const contexts = Array.from({ length: count }, (_, id) => ({
+      id,
+      texts: [] as string[],
+      getEmbeddingFor: vi.fn(async function (this: { texts: string[] }, text: string) {
+        contexts[id]!.texts.push(text);
+        await new Promise<void>((resolve) => pending.push(resolve));
+        return { vector: [id, text.length] };
+      }),
+    }));
+    return { contexts, release: () => { for (const resolve of pending.splice(0)) resolve(); } };
+  };
+  type EmbedContextStub = ReturnType<typeof fakeEmbedContexts>["contexts"][number];
+  const llmWith = (contexts: EmbedContextStub[]) => {
+    const llm = new LlamaCpp({}) as any; // any: stubs private members
+    llm._ciMode = false;
+    llm.touchActivity = vi.fn();
+    llm.ensureEmbedContexts = vi.fn().mockResolvedValue(contexts);
+    llm.truncateToContextSize = vi.fn(async (text: string) => ({ text, truncated: false, limit: 2048 }));
+    return llm;
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  test("least busy: overlapping single-text calls go to different contexts", async () => {
+    const { contexts, release } = fakeEmbedContexts(3);
+    const llm = llmWith(contexts);
+
+    const first = llm.embedBatch(["one"]);
+    await settle();
+    const second = llm.embedBatch(["two"]);
+    await settle();
+    const third = llm.embedBatch(["three"]);
+    await settle();
+    release();
+    await settle();
+    release();
+    const results = await Promise.all([first, second, third]);
+
+    expect(contexts.map((c) => c.texts)).toEqual([["one"], ["two"], ["three"]]);
+    expect(results.map((r: { embedding: number[] }[]) => r[0]!.embedding[0])).toEqual([0, 1, 2]);
+  });
+
+  test("least busy: a freed context takes work again and results keep input order", async () => {
+    const { contexts, release } = fakeEmbedContexts(2);
+    const llm = llmWith(contexts);
+
+    const first = llm.embedBatch(["a"]);
+    await settle();
+    release();
+    await first;
+    const batch = llm.embedBatch(["b", "cc", "ddd"]);
+    await settle();
+    for (let i = 0; i < 3; i++) { release(); await settle(); }
+    const results = await batch;
+
+    expect(contexts[0]!.texts).toEqual(["a", "b", "cc"]);
+    expect(results.map((r: { embedding: number[] }) => r.embedding[1])).toEqual([1, 2, 3]);
+  });
+});
+
 describe("LlamaCpp rerank prefix reuse (QMD_RERANK_PREFIX_REUSE)", () => {
   const codes = (text: string) => Array.from(text, (ch) => ch.charCodeAt(0));
   const hash = (tokens: number[]) => tokens.reduce((h, t) => (h * 31 + t) % 1_000_003, 7) / 1_000_003;
