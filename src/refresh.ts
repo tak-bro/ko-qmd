@@ -89,7 +89,11 @@ const EXCLUDED_DIRS = new Set(["node_modules", ".git", ".cache", "vendor", "dist
  * all a platform reports when a folder of notes is moved in.
  */
 const eventCounter = (collection: RefreshCollection): ((relativePath: string | null) => boolean) => {
-  const ignored = collection.ignore?.length ? picomatch(collection.ignore) : null;
+  // picomatch reads "!x" as "everything but x", while fast-glob's ignore list (what indexing
+  // uses) does not: with a negated pattern, filtering by ignore could drop events for files
+  // that are indexed. Count every such event instead — a spare walk is cheap, a missed edit is not.
+  const patterns = collection.ignore ?? [];
+  const ignored = patterns.length && !patterns.some(p => p.trim().startsWith("!")) ? picomatch(patterns) : null;
   return (relativePath) => {
     if (relativePath === null || relativePath === "") return true;
     const path = relativePath.split("\\").join("/");

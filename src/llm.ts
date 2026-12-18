@@ -1480,6 +1480,8 @@ export class LlamaCpp implements LLM {
     this.embedContexts = [];
     this.queryEmbedContexts = [];
     this.rerankContexts = [];
+    // A failure to build the lane may have been transient (memory since freed): try again.
+    this.queryLaneFailed = false;
     return { embed, rerank };
   }
 

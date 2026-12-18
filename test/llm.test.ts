@@ -1462,6 +1462,13 @@ describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
     }
   });
 
+  test("query lane: an idle unload lets a failed lane try again", async () => {
+    const { llm } = llmWithLane();
+    llm.queryLaneFailed = true;
+    await llm.disposeIdleResources();
+    expect(llm.queryLaneFailed).toBe(false);
+  });
+
   test("query lane: QMD_EMBED_PARALLELISM=1 opens one query context", async () => {
     const before = process.env.QMD_EMBED_PARALLELISM;
     process.env.QMD_EMBED_PARALLELISM = "1";

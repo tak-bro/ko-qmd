@@ -235,6 +235,17 @@ describe("createIndexRefresher with a watcher", () => {
     expect(f.snapshotted).toEqual(["notes"]);
   });
 
+  test("watch: with a negated ignore pattern every note event still counts", async () => {
+    // picomatch(["!README.md"]) matches every other path; fast-glob's ignore does not.
+    const negated: FakeCollection = { ...notes, ignore: ["!README.md"] };
+    const f = watchedDeps([negated], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("inbox/new.md");
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
   test("watch: an event naming only a folder (a moved folder of notes) makes the next query walk", async () => {
     const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
     const refresher = createIndexRefresher(f.deps);
