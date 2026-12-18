@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.9.0-ko.3] - 2026-12-18
+
 ### Performance
 
 - The daemon no longer walks every collection folder before a search. It
