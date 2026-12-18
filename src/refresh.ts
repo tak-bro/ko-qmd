@@ -122,6 +122,9 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   const watchKey = (c: RefreshCollection): string => JSON.stringify([c.path, c.pattern, c.ignore ?? []]);
   const watches = new Map<string, WatchState>();
   const inflightSeq = new Map<string, number>();
+  // One counter for every watcher, so a replaced watcher's numbers never repeat an older one's:
+  // a pass started under the old watcher can never pass for one started after the change.
+  let epoch = 0;
   let closed = false;
 
   const watchStateFor = (collection: RefreshCollection): WatchState | undefined => {
@@ -130,11 +133,12 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     const key = watchKey(collection);
     if (w && w.key === key) return w.failed ? undefined : w;
     if (w) {
-      // The collection now points elsewhere or indexes other files: walk it again.
+      // The collection now points elsewhere or indexes other files: walk it again. The state
+      // is kept, so a narrowed scope still shows up as a changed file count and re-indexes.
       w.handle?.close();
-      state.delete(collection.name);
+      forced.add(collection.name);
     }
-    const state_: WatchState = { key, seq: 0, handle: null, failed: false };
+    const state_: WatchState = { key, seq: ++epoch, handle: null, failed: false };
     watches.set(collection.name, state_);
     const fail = () => {
       if (state_.failed) return;
@@ -146,7 +150,7 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     try {
       state_.handle = deps.watch(
         collection,
-        (relativePath) => { if (eventCounts(relativePath)) state_.seq++; },
+        (relativePath) => { if (eventCounts(relativePath)) state_.seq = ++epoch; },
         fail,
       );
     } catch {

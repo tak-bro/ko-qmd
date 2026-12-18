@@ -385,6 +385,45 @@ describe("createIndexRefresher with a watcher", () => {
     expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
   });
 
+  test("watch: narrowing a collection's pattern re-indexes it even when no file is newer", async () => {
+    const scoped: FakeCollection = { ...notes };
+    const snapshots = { notes: { fileCount: 3, newestMtimeMs: 400_000 } };
+    const f = watchedDeps([scoped], snapshots);
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { pattern: string }).pattern = "journal/**/*.md";
+    snapshots.notes = { fileCount: 1, newestMtimeMs: 400_000 };
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.reindexed).toEqual(["notes"]);
+  });
+
+  test("watch: a query after a rescope does not reuse a pass started before it", async () => {
+    const held = heldSnapshots();
+    const scoped: FakeCollection = { ...notes };
+    const f = watchedDeps([scoped], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    let holding = false;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { if (holding) await held.hold(); return snapshot(c); },
+    });
+    await refresher.refreshIfStale(["notes"]);
+    holding = true;
+    f.watch("notes").emit("a.md");
+    const early = refresher.refreshIfStale(["notes"]);
+    await flush();
+    (scoped as { path: string }).path = "/elsewhere";
+    let lateDone = false;
+    const late = refresher.refreshIfStale(["notes"]).then(() => { lateDone = true; });
+    held.releaseAll();
+    await early;
+    await flush();
+    expect(lateDone).toBe(false);
+    held.releaseAll();
+    await late;
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
   test("watch: close stops every watcher", async () => {
     const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
     const refresher = createIndexRefresher(f.deps);
