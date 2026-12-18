@@ -441,9 +441,9 @@ reached. Rerank is about 93 % of a rerank-on search when warm, and what is left 
 prefix reuse is decoding each document's own tokens: in a profile of one rerank call, 8 documents
 of 256 tokens took 524–762 ms with less than 3 ms of KV erasing, under the same GPU contention. A
 single document measured 14 ms earlier on a quieter GPU. The floor without contention, and
-therefore the adjusted rerank-on target, is not measured. The remaining lever is decoding several
+therefore the adjusted rerank-on target, was not measured in this run. The lever left open was decoding several
 documents in one batch (multiple sequences per ranking context), which node-llama-cpp 3.22 does not
-expose for ranking contexts. Rerank off is inside its target when warm (43 / 71 ms with the GPU idle) and not when
+expose for ranking contexts. Both are measured under "The rerank decode floor" below. Rerank off is inside its target when warm (43 / 71 ms with the GPU idle) and not when
 cold (204 / 681 ms), where embedding dominates; locking the model weights in RAM did not help and
 added 1.36 GB of footprint, so it was reverted.
 
@@ -482,6 +482,45 @@ does not separate the builds. Whether the 1.7 GB smaller footprint shortens cold
 real pressure is left to the daemon's own query log after installing the branch: compare
 `embed` and `refresh` stage p50 / p90 over a week of `queries-YYYY-MM.jsonl` against the
 figures above.
+
+**The rerank decode floor (2026-12-18).** Can a warm rerank-on search get ten times faster
+(≤ 70 / 130 ms) with the same ranking? No. Same machine, GPU idle, base `475084d`, 232 logged
+searches (rerank on 90, off 142): rerank-on takes p50 697–711 / p90 1222–1243 ms over two warm
+runs, 96 % of it in the rerank stage.
+
+- **The GPU decodes at one rate.** A probe evaluated 40 documents of 256 tokens on the reranker
+  model at 9.0–10.8k tokens/s in every shape tried: one context or four, 4 to 40 sequences in one
+  context, batch sizes from 1,024 to 10,240, flash attention on or off. More contexts or bigger
+  batches only remove per-call overhead: a 64-token document took 11.3 ms alone and 6.0 ms in a
+  batch of 16, a 256-token one 28.2 ms and 24.9 ms.
+- **Today's cost per document.** `floor --label base --docs 8,40 --tokens 32,64,128,256` fits
+  ms/doc = 9.0 + 0.089 × tokens at 40 documents.
+- **What a search sends.** A trace of the replay counted 141 rerank calls for the 90 searches,
+  8 documents per call at the median (27 at p90), with the median document at the 256-token cap:
+  432,430 document tokens in 57.7 s of rerank time. At 0.089 ms per token, decoding alone is
+  38.5 s, two thirds of it. Removing every other cost would make rerank 1.5× faster, not 10×.
+- **Batched decoding, tried.** A proof of concept (branch `poc/rerank-batch-decode`, not merged)
+  scores a rerank call on one plain context with 16 sequences of 1,024 tokens and reads the
+  yes/no logits of the last token through `controlledEvaluate`, which is public API. Top-10 lists,
+  order included, were identical for all 232 searches. Rerank-on went from p50 711 to 656 ms and
+  697 to 666 ms in two paired runs, p90 from 1222 to 1359 ms and 1243 to 1388 ms, and footprint
+  from 2783–2853 MB to 4731–5802 MB. With 8 sequences of 768 tokens it was p50 735 → 697 ms,
+  p90 1312 → 1445 ms.
+- **Batched decoding, tuned.** A second version queues every evaluation of a round in the same
+  tick, so a round is one decode, uses 14 sequences of 640 tokens and keeps one ranking context
+  instead of four. Three paired warm runs (medians): rerank-on p50 684 → 633 ms (−7 %), p90
+  1189 → 1225 ms, footprint 2652–2914 → 2813–3668 MB, top-10 identical for all 232. `floor`
+  shows more (8 documents of 256 tokens 280 → 216 ms, 27 documents 863 → 749 ms) because it
+  repeats one query, which every sequence then already holds. With a new query per call each
+  sequence evaluates the query again: 287 → 225 ms at 8 documents and 962 → 902 ms at 27.
+  Evaluating the query once and copying it to the other sequences
+  (`_copyStateFromOtherSequence`) was slower (255 and 931 ms), moved scores by up to 2.5e-3
+  and changed the order at 27 documents. Not adopted: 7 % at the median, nothing at p90, and
+  about 770 MB more memory.
+
+Within 70 ms the GPU decodes about 800 tokens, and one rerank call sends 2,048 document tokens at
+the median. Getting there means fewer candidates, a lower token cap or a smaller model. Each of those changes the
+ranking, so it is a quality decision to judge with Stages 1–4, not a speed-up.
 
 To reproduce:
 
