@@ -221,18 +221,26 @@ describe("createIndexRefresher with a watcher", () => {
     expect(f.snapshotted).toEqual(["notes", "notes"]);
   });
 
-  test("watch: events under hidden, excluded or ignored paths leave the collection clean", async () => {
-    const drafts: FakeCollection = { ...notes, ignore: ["drafts/**"] };
-    const f = watchedDeps([drafts], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+  test("watch: events under hidden or always-excluded folders leave the collection clean", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
     const refresher = createIndexRefresher(f.deps);
     await refresher.refreshIfStale(["notes"]);
     f.watch("notes").emit(".obsidian/workspace.json");
     f.watch("notes").emit("sub/.git/index");
     f.watch("notes").emit("node_modules/x/readme.md");
-    f.watch("notes").emit("drafts/wip.md");
     f.advance(60_000);
     await refresher.refreshIfStale(["notes"]);
     expect(f.snapshotted).toEqual(["notes"]);
+  });
+
+  test("watch: an event under a collection's own ignore patterns still counts (indexing decides)", async () => {
+    const drafts: FakeCollection = { ...notes, ignore: ["drafts/**", "{A..Z..2}*.md"] };
+    const f = watchedDeps([drafts], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("README.md");
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
   });
 
   test("watch: with a negated ignore pattern every note event still counts", async () => {

@@ -17,7 +17,6 @@
 
 import { statSync, watch as fsWatch } from "node:fs";
 import { resolve } from "node:path";
-import picomatch from "picomatch";
 import type { QMDStore } from "./index.js";
 import {
   getStoreCollections,
@@ -83,25 +82,17 @@ export const WATCHED_SAFETY_WALK_FACTOR = 20;
 const EXCLUDED_DIRS = new Set(["node_modules", ".git", ".cache", "vendor", "dist", "build"]);
 
 /**
- * Whether an event at `relativePath` can change what the collection indexes. Mirrors
- * listCollectionFiles: hidden segments and the excluded directories never count, nor does a
- * path the collection ignores. Anything else counts — including a bare folder name, which is
- * all a platform reports when a folder of notes is moved in.
+ * Whether an event at `relativePath` can change what the collection indexes. Mirrors the fixed
+ * rules of listCollectionFiles: hidden segments and the excluded directories never count.
+ * A collection's own `ignore` patterns are deliberately not applied — fast-glob (indexing) and
+ * a matcher here disagree on negations and brace ranges, and a wrongly dropped event hides an
+ * edit, while a spare walk only costs one walk. A bare folder name counts: that is all a
+ * platform reports when a folder of notes is moved in.
  */
-const eventCounter = (collection: RefreshCollection): ((relativePath: string | null) => boolean) => {
-  // picomatch reads "!x" as "everything but x", while fast-glob's ignore list (what indexing
-  // uses) does not: with a negated pattern, filtering by ignore could drop events for files
-  // that are indexed. Count every such event instead — a spare walk is cheap, a missed edit is not.
-  const patterns = collection.ignore ?? [];
-  const ignored = patterns.length && !patterns.some(p => p.trim().startsWith("!")) ? picomatch(patterns) : null;
-  return (relativePath) => {
-    if (relativePath === null || relativePath === "") return true;
-    const path = relativePath.split("\\").join("/");
-    const parts = path.split("/");
-    if (parts.some(part => part.startsWith(".") || EXCLUDED_DIRS.has(part))) return false;
-    if (ignored?.(path)) return false;
-    return true;
-  };
+const eventCounts = (relativePath: string | null): boolean => {
+  if (relativePath === null || relativePath === "") return true;
+  const parts = relativePath.split("\\").join("/").split("/");
+  return !parts.some(part => part.startsWith(".") || EXCLUDED_DIRS.has(part));
 };
 
 type CollectionState = {
@@ -150,10 +141,9 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
       forced.add(collection.name);
     };
     try {
-      const counts = eventCounter(collection);
       state_.handle = deps.watch(
         collection,
-        (relativePath) => { if (counts(relativePath)) state_.seq++; },
+        (relativePath) => { if (eventCounts(relativePath)) state_.seq++; },
         fail,
       );
     } catch {

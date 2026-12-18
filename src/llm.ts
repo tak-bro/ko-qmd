@@ -1837,13 +1837,8 @@ export class LlamaCpp implements LLM {
     this.queryEmbedContextsCreatePromise = (async () => {
       const model = await this.ensureEmbedModel();
       const size = resolveQueryEmbedContextSize();
-      // Same cap as the pool: Windows CUDA crashes with overlapping contexts (#519),
-      // and QMD_EMBED_PARALLELISM limits every pool.
-      const llama = await this.ensureLlama();
-      const count = Math.min(
-        QUERY_LANE_MAX_CONTEXTS,
-        resolveSafeParallelism({ gpu: this.isCpuOffloadForced() ? false : llama.gpu, computed: QUERY_LANE_MAX_CONTEXTS }),
-      );
+      // embedOnQueryLane only gets here when the parallelism cap allows both contexts.
+      const count = QUERY_LANE_MAX_CONTEXTS;
       const threads = await this.threadsPerContext(count);
       for (let i = 0; i < count; i++) {
         try {
@@ -1880,6 +1875,11 @@ export class LlamaCpp implements LLM {
     if (options.isQuery !== true || this.queryLaneFailed) return null;
     const size = resolveQueryEmbedContextSize();
     if (size <= 0 || texts.length === 0 || texts.length > QUERY_LANE_MAX_TEXTS) return null;
+    // Lane and pool are separate contexts that can run at once. Where contexts must not
+    // overlap (Windows CUDA, #519) or the user capped them at one, queries stay on the pool.
+    const llama = await this.ensureLlama();
+    const cap = resolveSafeParallelism({ gpu: this.isCpuOffloadForced() ? false : llama.gpu, computed: QUERY_LANE_MAX_CONTEXTS });
+    if (cap < QUERY_LANE_MAX_CONTEXTS) return null;
 
     const model = await this.ensureEmbedModel();
     for (const text of texts) {

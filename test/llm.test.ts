@@ -1397,6 +1397,7 @@ describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
     llm.embedModel = { tokenize: (text: string) => Array.from({ length: text.length * tokensPerChar }, (_, i) => i) };
     llm.ensureEmbedModel = vi.fn().mockResolvedValue(llm.embedModel);
     llm.ensureQueryEmbedContexts = vi.fn().mockResolvedValue(lane);
+    llm.ensureLlama = vi.fn().mockResolvedValue({ gpu: "metal" });
     llm.ensureEmbedContexts = vi.fn().mockResolvedValue(pool);
     llm.truncateToContextSize = vi.fn(async (text: string) => ({ text, truncated: false, limit: 2048 }));
     return { llm, pool };
@@ -1469,20 +1470,15 @@ describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
     expect(llm.queryLaneFailed).toBe(false);
   });
 
-  test("query lane: QMD_EMBED_PARALLELISM=1 opens one query context", async () => {
+  test("query lane: QMD_EMBED_PARALLELISM=1 keeps queries on the document pool", async () => {
     const before = process.env.QMD_EMBED_PARALLELISM;
     process.env.QMD_EMBED_PARALLELISM = "1";
     try {
-      const llm = new LlamaCpp({}) as any; // any: stubs private members
-      llm._ciMode = false;
-      llm.touchActivity = vi.fn();
-      const createEmbeddingContext = vi.fn(async () => ({ getEmbeddingFor: vi.fn() }));
-      llm.ensureEmbedModel = vi.fn().mockResolvedValue({ createEmbeddingContext });
+      const { llm, pool } = llmWithLane();
       llm.ensureLlama = vi.fn().mockResolvedValue({ gpu: "metal" });
-      llm.threadsPerContext = vi.fn().mockResolvedValue(0);
-      const contexts = await llm.ensureQueryEmbedContexts();
-      expect(contexts).toHaveLength(1);
-      expect(createEmbeddingContext).toHaveBeenCalledTimes(1);
+      await llm.embedBatch(["short"], { isQuery: true });
+      expect(llm.ensureQueryEmbedContexts).not.toHaveBeenCalled();
+      expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
     } finally {
       if (before === undefined) delete process.env.QMD_EMBED_PARALLELISM;
       else process.env.QMD_EMBED_PARALLELISM = before;

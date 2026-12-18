@@ -179,8 +179,8 @@ findable without running `qmd update`. The daemon watches each collection's
 folder (FSEvents on macOS, inotify on Linux): a collection with no file event
 since its last check is not walked at all, so the check costs nothing on an
 unchanged collection, and a note saved a second ago is found by the next search.
-Events under hidden folders, `node_modules`-style folders and the collection's
-`ignore` patterns do not count. Because a watcher can miss events, an unchanged
+Events under hidden folders and the folders indexing always skips
+(`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`) do not count. Because a watcher can miss events, an unchanged
 collection is still walked every 10 minutes, in the background after the
 search has answered. Where a folder cannot be watched, or with
 `QMD_REFRESH_WATCH=0`, each collection is checked at most once every 30
