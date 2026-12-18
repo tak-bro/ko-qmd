@@ -232,7 +232,8 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     // A pass that started before the last event may already have walked past the changed file.
     const runningSeq = inflightSeq.get(collection.name) ?? -1;
     if (runningSeq >= arrivalSeq) return running;
-    return running.then(() => refreshShared(collection));
+    // Look the collection up again: its config may have changed while that pass ran.
+    return running.then(() => refreshIfStale([collection.name]));
   };
 
   const refreshIfStale = async (names: readonly string[]): Promise<void> => {
