@@ -447,6 +447,42 @@ expose for ranking contexts. Rerank off is inside its target when warm (43 / 71 
 cold (204 / 681 ms), where embedding dominates; locking the model weights in RAM did not help and
 added 1.36 GB of footprint, so it was reverted.
 
+**Cold searches in daily use (2026-12-18).** The daemon's own query log tells a different
+story from the warm replay. From 2026-12-05 to 2026-12-18 (95 searches, 2.9.0-ko.2, a 48 GB
+M-series Mac) rerank-off searches took p50 689 / p90 3397 ms and rerank-on p50 3333 / p90
+8430 ms, against 34 and 690 ms warm. The embed stage alone was p50 541 ms, where it takes 12 ms
+warm, and the refresh stage reached p90 920 ms. The running daemon showed why: footprint
+4115 MB with 97 MB resident, and 13.6 of 15 GB of swap in use. Between searches the
+machine pushes the daemon's memory out, and the next search pages it back in. In one process,
+LlamaCpp held 2236 MB after a single query embedding (eight 2048-token embedding contexts)
+and 4334 MB after a rerank (four ranking contexts). An embedding context measured 338 MB at
+2048 tokens and 91 MB at 512, and the same query embedded at both sizes gave an identical
+vector (largest difference 0). `useMlock` was measured and rejected: it copies the weights out
+of the mapped file, and footprint went from 472 MB to 1389 MB.
+
+Two changes follow. The refresh watches collection folders and walks a collection only after a
+file event. Queries embed on at most two 512-token contexts, so a daemon that only searches
+never builds the document pool. Paired replay of the same 227 logged searches, base `f71456a`
+against the branch:
+
+| Run | Build | rerank on p50 / p90 | rerank off p50 / p90 | refresh (off) p50 / p90 | embed (off) p50 / p90 | footprint MB |
+|---|---|---|---|---|---|---|
+| warm, 1 run | base | 690 / 1204 | 34 / 53 | 1 / 1 | 12 / 32 | 4551 |
+| | branch | 697 / 1255 | 32 / 45 | 1 / 1 | 12 / 22 | 2870 |
+| cold 600 s, 5 per path | base | 1249 / 1730 | 96 / 143 | 14 / 27 | 67 / 88 | 4251 |
+| | branch | 1164 / 1688 | 106 / 183 | 2 / 3 | 85 / 149 | 2531 |
+
+Top-10 lists, order included, are identical for all 227 searches (warm). On the rerank-on
+path the branch's refresh p90 is 120 ms: the first search after start-up walks every collection
+once. The target of a tenth of the logged latency (rerank off ≤ 70 / 340 ms) is **not shown**.
+The replay daemons are fresh and the machine did not push them out within 600 s: base cold was
+only 2.8× its warm time, against 20× in the daemon's log, so this bench cannot reproduce the
+memory-pressure loss that the footprint cut is aimed at. Cold rerank-off at 5 searches per path
+does not separate the builds. Whether the 1.7 GB smaller footprint shortens cold searches under
+real pressure is left to the daemon's own query log after installing the branch: compare
+`embed` and `refresh` stage p50 / p90 over a week of `queries-YYYY-MM.jsonl` against the
+figures above.
+
 To reproduce:
 
 ```sh

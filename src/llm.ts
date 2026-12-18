@@ -806,6 +806,25 @@ type ParallelismOptions = {
   envValue?: string;
 };
 
+/**
+ * Tokens per query-embedding context (QMD_EMBED_QUERY_CONTEXT_SIZE). Short
+ * search queries embed on small dedicated contexts instead of the 2048-token
+ * document pool. Default 512; 0 turns the lane off; invalid values warn and
+ * fall back to 512.
+ */
+export function resolveQueryEmbedContextSize(envValue = process.env.QMD_EMBED_QUERY_CONTEXT_SIZE): number {
+  const normalized = envValue?.trim() ?? "";
+  if (!normalized) return DEFAULT_QUERY_EMBED_CONTEXT_SIZE;
+  if (!/^\d+$/.test(normalized)) {
+    process.stderr.write(`QMD Warning: invalid QMD_EMBED_QUERY_CONTEXT_SIZE="${envValue}", using ${DEFAULT_QUERY_EMBED_CONTEXT_SIZE}.\n`);
+    return DEFAULT_QUERY_EMBED_CONTEXT_SIZE;
+  }
+  return Number(normalized);
+}
+const DEFAULT_QUERY_EMBED_CONTEXT_SIZE = 512;
+const QUERY_LANE_MAX_CONTEXTS = 2;
+const QUERY_LANE_MAX_TEXTS = 4;
+
 export function resolveParallelismOverride(envValue = process.env.QMD_EMBED_PARALLELISM): number | undefined {
   const normalized = envValue?.trim() ?? "";
   if (!normalized) return undefined;
@@ -1265,6 +1284,10 @@ export class LlamaCpp implements LLM {
   private embedModel: LlamaModel | null = null;
   private embedModelPath: string | null = null;
   private embedContexts: LlamaEmbeddingContext[] = [];
+  /** Small contexts for short search queries (the "query lane"). */
+  private queryEmbedContexts: LlamaEmbeddingContext[] = [];
+  /** Set when the query lane could not create a context; queries then use the document pool. */
+  private queryLaneFailed = false;
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
@@ -1408,7 +1431,7 @@ export class LlamaCpp implements LLM {
    * Check if any contexts are currently loaded (and therefore worth unloading on inactivity).
    */
   private hasLoadedContexts(): boolean {
-    return !!(this.embedContexts.length > 0 || this.rerankContexts.length > 0);
+    return !!(this.embedContexts.length > 0 || this.queryEmbedContexts.length > 0 || this.rerankContexts.length > 0);
   }
 
   /**
@@ -1452,10 +1475,13 @@ export class LlamaCpp implements LLM {
     embed: LlamaEmbeddingContext[];
     rerank: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[];
   } {
-    const embed = this.embedContexts;
+    const embed = [...this.embedContexts, ...this.queryEmbedContexts];
     const rerank = this.rerankContexts;
     this.embedContexts = [];
+    this.queryEmbedContexts = [];
     this.rerankContexts = [];
+    // A failure to build the lane may have been transient (memory since freed): try again.
+    this.queryLaneFailed = false;
     return { embed, rerank };
   }
 
@@ -1795,6 +1821,109 @@ export class LlamaCpp implements LLM {
     }
   }
 
+  private queryEmbedContextsCreatePromise: Promise<LlamaEmbeddingContext[]> | null = null;
+
+  /** Load the small query-lane contexts (lazy), de-duplicating concurrent creation. */
+  private async ensureQueryEmbedContexts(): Promise<LlamaEmbeddingContext[]> {
+    if (this.queryEmbedContexts.length > 0) {
+      this.touchActivity();
+      return this.queryEmbedContexts;
+    }
+
+    if (this.queryEmbedContextsCreatePromise) {
+      return await this.queryEmbedContextsCreatePromise;
+    }
+
+    this.queryEmbedContextsCreatePromise = (async () => {
+      const model = await this.ensureEmbedModel();
+      const size = resolveQueryEmbedContextSize();
+      // embedOnQueryLane only gets here when the parallelism cap allows both contexts.
+      const count = QUERY_LANE_MAX_CONTEXTS;
+      const threads = await this.threadsPerContext(count);
+      for (let i = 0; i < count; i++) {
+        try {
+          this.queryEmbedContexts.push(await model.createEmbeddingContext({
+            contextSize: size,
+            batchSize: size,
+            ...(threads > 0 ? { threads } : {}),
+          }));
+        } catch {
+          if (this.queryEmbedContexts.length === 0) throw new Error("Failed to create any query embedding context");
+          break;
+        }
+      }
+      this.touchActivity();
+      return this.queryEmbedContexts;
+    })();
+
+    try {
+      return await this.queryEmbedContextsCreatePromise;
+    } finally {
+      this.queryEmbedContextsCreatePromise = null;
+    }
+  }
+
+  /**
+   * Embed short search queries on the query lane. Returns null when the lane
+   * does not apply (not a query, lane off, too many or too long texts), so the
+   * caller falls back to the document pool.
+   */
+  private async embedOnQueryLane(
+    texts: string[],
+    options: EmbedOptions
+  ): Promise<(EmbeddingResult | null)[] | null> {
+    if (options.isQuery !== true || this.queryLaneFailed) return null;
+    const size = resolveQueryEmbedContextSize();
+    if (size <= 0 || texts.length === 0 || texts.length > QUERY_LANE_MAX_TEXTS) return null;
+    // Lane and pool are separate contexts that can run at once. Where contexts must not
+    // overlap (Windows CUDA, #519) or the user capped them at one, queries stay on the pool.
+    const llama = await this.ensureLlama();
+    const cap = resolveSafeParallelism({ gpu: this.isCpuOffloadForced() ? false : llama.gpu, computed: QUERY_LANE_MAX_CONTEXTS });
+    if (cap < QUERY_LANE_MAX_CONTEXTS) return null;
+
+    const model = await this.ensureEmbedModel();
+    // The lane never truncates: a text past either the lane or the pool's limit
+    // (QMD_EMBED_CONTEXT_SIZE may be smaller) goes to the pool, which does.
+    const limit = Math.min(size - 8, this.resolveEmbedTokenLimit() - 4);
+    for (const text of texts) {
+      if (model.tokenize(text).length > limit) return null;
+    }
+
+    let contexts: LlamaEmbeddingContext[];
+    try {
+      contexts = await this.ensureQueryEmbedContexts();
+    } catch (error) {
+      // The pool may still fit where the lane did not (memory taken by the pool and the
+      // reranker, or a size the model rejects): fall back, and stop trying the lane.
+      this.queryLaneFailed = true;
+      console.error("Query embedding contexts unavailable, embedding queries on the document pool:", error);
+      return null;
+    }
+    const byLoad = contexts
+      .map((ctx, i) => ({ ctx, i, load: this.embedContextLoad.get(ctx) ?? 0 }))
+      .sort((a, b) => a.load - b.load || a.i - b.i)
+      .map(({ ctx }) => ctx);
+    const ctx = byLoad[0]!;
+
+    this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 0) + 1);
+    try {
+      const results: (EmbeddingResult | null)[] = [];
+      for (const text of texts) {
+        try {
+          const embedding = await ctx.getEmbeddingFor(text);
+          this.touchActivity();
+          results.push({ embedding: Array.from(embedding.vector), model: options.model ?? this.embedModelUri });
+        } catch (err) {
+          console.error("Embedding error for text:", err);
+          results.push(null);
+        }
+      }
+      return results;
+    } finally {
+      this.embedContextLoad.set(ctx, (this.embedContextLoad.get(ctx) ?? 1) - 1);
+    }
+  }
+
   /**
    * Get a single embed context (for single-embed calls). Uses first from pool.
    */
@@ -2023,6 +2152,9 @@ export class LlamaCpp implements LLM {
       this.touchActivity();
 
       try {
+        const lane = await this.embedOnQueryLane([text], options);
+        if (lane) return lane[0]!;
+
         const context = await this.ensureEmbedContext();
 
         // Guard: truncate text that exceeds model context window to prevent GGML crash
@@ -2068,6 +2200,9 @@ export class LlamaCpp implements LLM {
     this.touchActivity();
 
     try {
+      const lane = await this.embedOnQueryLane(texts, options);
+      if (lane) return lane;
+
       const contexts = await this.ensureEmbedContexts();
       const n = contexts.length;
 
@@ -2553,6 +2688,7 @@ export class LlamaCpp implements LLM {
     // Clear any in-flight load/create promises
     this.embedModelLoadPromise = null;
     this.embedContextsCreatePromise = null;
+    this.queryEmbedContextsCreatePromise = null;
     this.generateModelLoadPromise = null;
     this.rerankModelLoadPromise = null;
     this.rerankContextsCreatePromise = null;

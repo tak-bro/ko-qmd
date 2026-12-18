@@ -175,8 +175,16 @@ The HTTP server exposes two endpoints:
 
 Before each search, the daemon checks the collections that search covers and
 re-indexes the ones that changed on disk, so a note written a minute ago is
-findable without running `qmd update`. Each collection is checked at most once
-every 30 seconds. The refresh updates the text index only: a new or edited note
+findable without running `qmd update`. The daemon watches each collection's
+folder (FSEvents on macOS, inotify on Linux): a collection with no file event
+since its last check is not walked at all, so the check costs nothing on an
+unchanged collection, and a note saved a second ago is found by the next search.
+Events under hidden folders and the folders indexing always skips
+(`node_modules`, `.git`, `.cache`, `vendor`, `dist`, `build`) do not count. Because a watcher can miss events, an unchanged
+collection is still walked every 10 minutes, in the background after the
+search has answered. Where a folder cannot be watched, or with
+`QMD_REFRESH_WATCH=0`, each collection is checked at most once every 30
+seconds, before the search. The refresh updates the text index only: a new or edited note
 is found by keyword search right away and by vector search after the next
 `qmd embed`. It never runs a collection's `update:` command, never clears the
 LLM cache, and leaves a collection alone when its folder has vanished or turned
@@ -1275,7 +1283,8 @@ full-corpus answer that looks exactly like a narrow one.
 
 They compare against the index's `modified_at`, which is when the document was
 last indexed with changed content — not the file's mtime. The daemon's index
-refresh keeps those within 30 seconds of each other; for CLI searches, `--since`
+refresh keeps those within one search of each other (30 seconds where a
+folder cannot be watched); for CLI searches, `--since`
 is only as current as your last `qmd update`.
 
 When a filter leaves nothing to search, the empty result says so rather than
@@ -1800,6 +1809,8 @@ llm_cache              -- Cached LLM responses (query expansion, rerank scores)
 | `QMD_RERANK_DEADLINE_MS` | `10000` | ko-qmd: `qmd mcp` (stdio and HTTP) stops waiting for the reranker this many ms after the rerank model is loaded and answers in RRF order, without applying `minScore` to those 1/rank scores. The rerank keeps running and fills the rerank cache; until it finishes, later queries skip the reranker (logged once) rather than queue behind it. The REST `/query` response and the MCP `query` tool's structured content then carry `timeouts: ["rerank"]` (and the tool's text says so). `0` waits. The CLI search commands and the SDK never set a deadline |
 | `QMD_LLM_IDLE_TIMEOUT_MS` | `300000` | ko-qmd: idle time in ms before loaded models and contexts are unloaded; `0` never unloads. Overrides the SDK's `createStore()` timeout, so a long-running HTTP daemon can skip the model reload on its first search after a quiet spell, at the cost of keeping that memory in use. |
 | `QMD_LLM_LOAD_TIMEOUT_MS` | `120000` | ko-qmd: caps the model-load wait per stage in `qmd mcp` (stdio and HTTP); past it the stage is skipped. `0` waits forever. |
+| `QMD_EMBED_QUERY_CONTEXT_SIZE` | `512` | ko-qmd: tokens per query-embedding context. Search queries (up to 4 texts, each within this size) embed on at most 2 contexts of this size instead of the document-embedding pool, so a daemon that only searches never allocates that pool. `0` embeds queries on the pool. The vectors are the same either way. |
+| `QMD_REFRESH_WATCH` | on | ko-qmd: `0` stops the daemon watching collection folders; each collection is then checked at most every 30 seconds, before the search. |
 | `QMD_EMBED_PARALLELISM` | automatic | Override embedding/reranking context parallelism (1-8). Windows CUDA defaults to `1` because parallel CUDA contexts can crash with `ggml-cuda.cu:98`; use Vulkan or raise this only if your driver is stable. |
 
 ## How It Works
