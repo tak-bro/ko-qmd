@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Performance
+
+- The daemon no longer walks every collection folder before a search. It
+  watches each collection's folder and walks one only after a file event
+  under it, so a search on unchanged collections skips the refresh entirely
+  and a note saved a second ago is found by the next search instead of up to
+  30 seconds later. Events under hidden folders and the folders indexing always
+  skips do not count. Unchanged
+  collections are still walked every 10 minutes, in the background, in case a
+  watcher missed something. `QMD_REFRESH_WATCH=0`, or a folder that cannot
+  be watched, keeps the old check-every-30-seconds walk.
+- Search queries embed on their own small contexts. A short query used to
+  make the daemon create the document-embedding pool: eight 2,048-token
+  contexts, 2.2 GB with the default model. Queries (up to four texts, each
+  within 512 tokens) now use at most two 512-token contexts (about 90 MB
+  each), so a daemon that only searches never allocates the pool. Measured
+  embeddings are identical. `QMD_EMBED_QUERY_CONTEXT_SIZE` sets the size;
+  `0` puts queries back on the pool.
+- Paired replay of 227 logged searches: daemon footprint 4551 → 2870 MB
+  (warm) and 4251 → 2531 MB (after 600 s idle gaps), refresh stage p50/p90
+  14/27 → 2/3 ms on cold rerank-off searches, top-10 identical for all 227.
+  Cold search latency under real memory pressure is not measured yet: the
+  replay daemons were not pushed out of memory within 600 s. Conditions in
+  `docs/eval/README.md` (Stage 5).
+
 ## [2.9.0-ko.2] - 2026-12-04
 
 ### Changes

@@ -23,6 +23,7 @@ import {
   withNativeStdoutRedirectedToStderr,
   resolveParallelismOverride,
   resolveIdleTimeoutOverride,
+  resolveQueryEmbedContextSize,
   resolveSafeParallelism,
   computeGpuContextPoolSize,
   estimateEmbedContextMB,
@@ -1371,6 +1372,146 @@ describe("LlamaCpp embedding context assignment", () => {
 
     expect(contexts[0]!.texts).toEqual(["a", "b", "cc"]);
     expect(results.map((r: { embedding: number[] }) => r.embedding[1])).toEqual([1, 2, 3]);
+  });
+});
+
+describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
+  // A context that records what it embedded and can be disposed.
+  const fakeContext = (id: number) => ({
+    id,
+    texts: [] as string[],
+    disposed: false,
+    getEmbeddingFor: vi.fn(async function (text: string) {
+      lane[id]?.texts.push(text);
+      return { vector: [id, text.length] };
+    }),
+    dispose: vi.fn(async function () { if (lane[id]) lane[id]!.disposed = true; }),
+  });
+  let lane: ReturnType<typeof fakeContext>[] = [];
+  const llmWithLane = (tokensPerChar = 1) => {
+    lane = [fakeContext(0), fakeContext(1)];
+    const pool = [fakeContext(100)];
+    const llm = new LlamaCpp({}) as any; // any: stubs private members
+    llm._ciMode = false;
+    llm.touchActivity = vi.fn();
+    llm.embedModel = { tokenize: (text: string) => Array.from({ length: text.length * tokensPerChar }, (_, i) => i) };
+    llm.ensureEmbedModel = vi.fn().mockResolvedValue(llm.embedModel);
+    llm.ensureQueryEmbedContexts = vi.fn().mockResolvedValue(lane);
+    llm.ensureLlama = vi.fn().mockResolvedValue({ gpu: "metal" });
+    llm.ensureEmbedContexts = vi.fn().mockResolvedValue(pool);
+    llm.truncateToContextSize = vi.fn(async (text: string) => ({ text, truncated: false, limit: 2048 }));
+    return { llm, pool };
+  };
+
+  test("query lane: a short isQuery embedBatch uses the query contexts, not the document pool", async () => {
+    const { llm } = llmWithLane();
+    const results = await llm.embedBatch(["how do I restart the daemon"], { isQuery: true });
+    expect(llm.ensureEmbedContexts).not.toHaveBeenCalled();
+    expect(lane[0]!.texts).toEqual(["how do I restart the daemon"]);
+    expect(results[0]!.embedding).toEqual([0, 27]);
+  });
+
+  test("query lane: embed() with isQuery uses the query contexts", async () => {
+    const { llm } = llmWithLane();
+    await llm.embed("short query", { isQuery: true });
+    expect(llm.ensureEmbedContexts).not.toHaveBeenCalled();
+    expect(lane.flatMap((c) => c.texts)).toEqual(["short query"]);
+  });
+
+  test("query lane: a batch without isQuery goes to the document pool", async () => {
+    const { llm, pool } = llmWithLane();
+    await llm.embedBatch(["a short document chunk"]);
+    expect(llm.ensureQueryEmbedContexts).not.toHaveBeenCalled();
+    expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+  });
+
+  test("query lane: an isQuery text longer than the query context goes to the document pool", async () => {
+    const { llm, pool } = llmWithLane();
+    await llm.embedBatch(["x".repeat(600)], { isQuery: true });
+    expect(lane.flatMap((c) => c.texts)).toEqual([]);
+    expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+  });
+
+  test("query lane: a text past a smaller document limit goes to the pool, which truncates", async () => {
+    const { llm, pool } = llmWithLane();
+    llm.resolveEmbedTokenLimit = vi.fn(() => 256);
+    await llm.embedBatch(["x".repeat(300)], { isQuery: true });
+    expect(lane.flatMap((c) => c.texts)).toEqual([]);
+    expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+  });
+
+  test("query lane: overlapping queries go to different query contexts", async () => {
+    const { llm } = llmWithLane();
+    await Promise.all([
+      llm.embedBatch(["first"], { isQuery: true }),
+      llm.embedBatch(["second"], { isQuery: true }),
+    ]);
+    expect(lane.map((c) => c.texts.length)).toEqual([1, 1]);
+  });
+
+  test("query lane: idle unload disposes the query contexts too", async () => {
+    const { llm } = llmWithLane();
+    llm.queryEmbedContexts = lane;
+    await llm.disposeIdleResources();
+    expect(lane.every((c) => c.disposed)).toBe(true);
+  });
+
+  test("query lane: a lane that cannot create a context falls back to the document pool and stays off", async () => {
+    const { llm, pool } = llmWithLane();
+    llm.ensureQueryEmbedContexts = vi.fn().mockRejectedValue(new Error("Failed to create any query embedding context"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = await llm.embedBatch(["short"], { isQuery: true });
+      await llm.embedBatch(["again"], { isQuery: true });
+      expect(first[0]).not.toBeNull();
+      expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(2);
+      expect(llm.ensureQueryEmbedContexts).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  test("query lane: an idle unload lets a failed lane try again", async () => {
+    const { llm } = llmWithLane();
+    llm.queryLaneFailed = true;
+    await llm.disposeIdleResources();
+    expect(llm.queryLaneFailed).toBe(false);
+  });
+
+  test("query lane: QMD_EMBED_PARALLELISM=1 keeps queries on the document pool", async () => {
+    const before = process.env.QMD_EMBED_PARALLELISM;
+    process.env.QMD_EMBED_PARALLELISM = "1";
+    try {
+      const { llm, pool } = llmWithLane();
+      llm.ensureLlama = vi.fn().mockResolvedValue({ gpu: "metal" });
+      await llm.embedBatch(["short"], { isQuery: true });
+      expect(llm.ensureQueryEmbedContexts).not.toHaveBeenCalled();
+      expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+    } finally {
+      if (before === undefined) delete process.env.QMD_EMBED_PARALLELISM;
+      else process.env.QMD_EMBED_PARALLELISM = before;
+    }
+  });
+
+  test("query lane: QMD_EMBED_QUERY_CONTEXT_SIZE sizes the lane and 0 turns it off", () => {
+    expect(resolveQueryEmbedContextSize(undefined)).toBe(512);
+    expect(resolveQueryEmbedContextSize("256")).toBe(256);
+    expect(resolveQueryEmbedContextSize("0")).toBe(0);
+    expect(resolveQueryEmbedContextSize("nope")).toBe(512);
+  });
+
+  test("query lane: with the lane off an isQuery batch goes to the document pool", async () => {
+    const before = process.env.QMD_EMBED_QUERY_CONTEXT_SIZE;
+    process.env.QMD_EMBED_QUERY_CONTEXT_SIZE = "0";
+    try {
+      const { llm, pool } = llmWithLane();
+      await llm.embedBatch(["short"], { isQuery: true });
+      expect(llm.ensureQueryEmbedContexts).not.toHaveBeenCalled();
+      expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+    } finally {
+      if (before === undefined) delete process.env.QMD_EMBED_QUERY_CONTEXT_SIZE;
+      else process.env.QMD_EMBED_QUERY_CONTEXT_SIZE = before;
+    }
   });
 });
 

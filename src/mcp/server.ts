@@ -316,6 +316,13 @@ async function refreshAfterWrite(store: QMDStore, collection: string): Promise<v
   }
 }
 
+/** Stop the store's directory watchers before the store goes away. */
+async function closeRefresher(store: QMDStore): Promise<void> {
+  const refresher = refreshers.get(store);
+  refreshers.delete(store);
+  await refresher?.close();
+}
+
 function refresherFor(store: QMDStore): IndexRefresher {
   let refresher = refreshers.get(store);
   if (!refresher) {
@@ -2462,7 +2469,7 @@ export async function startMcpServer(options: McpStdioServerOptions = {}): Promi
     // so shutdown closes it before the transport and drains through it.
     lifecycle: inflight,
     closeServer: () => handle.close(),
-    closeStore: () => store.close(),
+    closeStore: async () => { await closeRefresher(store); return store.close(); },
     // Process ownership is opted into, never implied: an embedded host decides
     // what a reported timeout or a failed step means for its own exit.
     ...(standby
@@ -3221,7 +3228,7 @@ export async function startMcpHttpServer(
       },
       listenerClosed: () => listenerClosed.promise,
       closeTransport: () => mcpHandler.close(),
-      closeStore: () => store.close(),
+      closeStore: async () => { await closeRefresher(store); return store.close(); },
       finishTeardown: () => lifecycle.finishTeardown(),
     },
     {

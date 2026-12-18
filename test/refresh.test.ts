@@ -173,6 +173,266 @@ describe("createIndexRefresher", () => {
   });
 });
 
+type FakeWatch = { emit: (path: string | null) => void; fail: () => void; closed: () => boolean };
+
+const watchedDeps = (collections: FakeCollection[], snapshots: Record<string, CollectionSnapshot>) => {
+  const f = fakeDeps(collections, snapshots);
+  const watches = new Map<string, FakeWatch>();
+  const deps = {
+    ...f.deps,
+    watch: (c: RefreshCollection, onChange: (path: string | null) => void, onFail: () => void) => {
+      let closed = false;
+      watches.set(c.name, { emit: onChange, fail: onFail, closed: () => closed });
+      return { close: () => { closed = true; } };
+    },
+  };
+  return { ...f, deps, watch: (name: string) => watches.get(name)! };
+};
+
+/** A snapshot that waits until the test lets it go, to hold a pass open. */
+const heldSnapshots = () => {
+  const releases: (() => void)[] = [];
+  return {
+    hold: async () => { await new Promise<void>(r => releases.push(r)); },
+    releaseAll: () => { while (releases.length) releases.shift()!(); },
+    pending: () => releases.length,
+  };
+};
+
+const flush = () => new Promise(r => setTimeout(r, 0));
+
+describe("createIndexRefresher with a watcher", () => {
+  test("watch: a clean watched collection is not walked again after the cooldown", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.advance(60_000);
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes"]);
+  });
+
+  test("watch: a note event makes the next query walk inside the cooldown", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("inbox/new.md");
+    f.advance(1_000);
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: events under hidden or always-excluded folders leave the collection clean", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit(".obsidian/workspace.json");
+    f.watch("notes").emit("sub/.git/index");
+    f.watch("notes").emit("node_modules/x/readme.md");
+    f.advance(60_000);
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes"]);
+  });
+
+  test("watch: an event under a collection's own ignore patterns still counts (indexing decides)", async () => {
+    const drafts: FakeCollection = { ...notes, ignore: ["drafts/**", "{A..Z..2}*.md"] };
+    const f = watchedDeps([drafts], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("README.md");
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: with a negated ignore pattern every note event still counts", async () => {
+    // picomatch(["!README.md"]) matches every other path; fast-glob's ignore does not.
+    const negated: FakeCollection = { ...notes, ignore: ["!README.md"] };
+    const f = watchedDeps([negated], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("inbox/new.md");
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: an event naming only a folder (a moved folder of notes) makes the next query walk", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit("projects");
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").emit(null);
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
+  test("watch: a failed watcher falls back to the cooldown walk", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    f.watch("notes").fail();
+    expect(f.watch("notes").closed()).toBe(true);
+    // The failure itself may have hidden an event: the next query walks.
+    await refresher.refreshIfStale(["notes"]);
+    f.advance(10_000);
+    await refresher.refreshIfStale(["notes"]);
+    f.advance(30_000);
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
+  test("watch: a query joining a pass that started before a write waits for a fresh walk", async () => {
+    const held = heldSnapshots();
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { await held.hold(); return snapshot(c); },
+    });
+    const first = refresher.refreshIfStale(["notes"]);
+    await flush();
+    held.releaseAll();
+    await first;
+
+    f.watch("notes").emit("a.md");
+    const early = refresher.refreshIfStale(["notes"]);
+    await flush();
+    expect(held.pending()).toBe(1);
+    // Written while that pass is walking: the walk may already be past it.
+    f.watch("notes").emit("b.md");
+    let lateDone = false;
+    const late = refresher.refreshIfStale(["notes"]).then(() => { lateDone = true; });
+    held.releaseAll();
+    await early;
+    await flush();
+    expect(lateDone).toBe(false);
+    held.releaseAll();
+    await late;
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
+  test("watch: past the safety interval a clean collection walks in the background, not in the query", async () => {
+    const held = heldSnapshots();
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    let holding = false;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { if (holding) await held.hold(); return snapshot(c); },
+    });
+    await refresher.refreshIfStale(["notes"]);
+    holding = true;
+    f.advance(20 * 30_000 + 1);
+    await refresher.refreshIfStale(["notes"]);
+    // The query returned while the safety walk is still held open.
+    expect(held.pending()).toBe(1);
+    held.releaseAll();
+    await flush();
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: refreshNow still walks a clean watched collection", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    await refresher.refreshNow(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: close waits for a background walk before returning", async () => {
+    const held = heldSnapshots();
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    let holding = false;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { if (holding) await held.hold(); return snapshot(c); },
+    });
+    await refresher.refreshIfStale(["notes"]);
+    holding = true;
+    f.advance(20 * 30_000 + 1);
+    await refresher.refreshIfStale(["notes"]);
+    let closedDone = false;
+    const closing = refresher.close().then(() => { closedDone = true; });
+    await flush();
+    expect(closedDone).toBe(false);
+    held.releaseAll();
+    await closing;
+    expect(closedDone).toBe(true);
+  });
+
+  test("watch: a collection whose folder changed is watched again and walked", async () => {
+    const moving: FakeCollection = { ...notes };
+    const f = watchedDeps([moving], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    const first = f.watch("notes");
+    (moving as { path: string }).path = "/elsewhere";
+    await refresher.refreshIfStale(["notes"]);
+    expect(first.closed()).toBe(true);
+    expect(f.watch("notes")).not.toBe(first);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
+  test("watch: a collection whose pattern or ignore changed is walked again", async () => {
+    const scoped: FakeCollection = { ...notes };
+    const f = watchedDeps([scoped], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { pattern: string }).pattern = "**/*.{md,txt}";
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { ignore?: string[] }).ignore = ["drafts/**"];
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
+  test("watch: narrowing a collection's pattern re-indexes it even when no file is newer", async () => {
+    const scoped: FakeCollection = { ...notes };
+    const snapshots = { notes: { fileCount: 3, newestMtimeMs: 400_000 } };
+    const f = watchedDeps([scoped], snapshots);
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { pattern: string }).pattern = "journal/**/*.md";
+    snapshots.notes = { fileCount: 1, newestMtimeMs: 400_000 };
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.reindexed).toEqual(["notes"]);
+  });
+
+  test("watch: a query after a rescope does not reuse a pass started before it", async () => {
+    const held = heldSnapshots();
+    const scoped: FakeCollection = { ...notes };
+    const f = watchedDeps([scoped], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    let holding = false;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { if (holding) await held.hold(); return snapshot(c); },
+    });
+    await refresher.refreshIfStale(["notes"]);
+    holding = true;
+    f.watch("notes").emit("a.md");
+    const early = refresher.refreshIfStale(["notes"]);
+    await flush();
+    (scoped as { path: string }).path = "/elsewhere";
+    let lateDone = false;
+    const late = refresher.refreshIfStale(["notes"]).then(() => { lateDone = true; });
+    held.releaseAll();
+    await early;
+    await flush();
+    expect(lateDone).toBe(false);
+    held.releaseAll();
+    await late;
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
+  test("watch: close stops every watcher", async () => {
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    refresher.close();
+    expect(f.watch("notes").closed()).toBe(true);
+  });
+});
+
 describe("createStoreIndexRefresher", () => {
   let root: string;
   let docs: string;
@@ -212,6 +472,26 @@ describe("createStoreIndexRefresher", () => {
 
     const hits = await store.searchLex("zanzibar");
     expect(hits.map(h => h.displayPath)).toEqual(["docs/new.md"]);
+  });
+
+  test("watch: a note written into a watched collection is findable on the next query inside the cooldown", async () => {
+    const refresher = createStoreIndexRefresher(store);
+    try {
+      await refresher.refreshIfStale(["docs"]);
+      await writeFile(join(docs, "new.md"), "# New\n\nzanzibar lives here\n");
+      const future = new Date(Date.now() + 5_000);
+      await utimes(join(docs, "new.md"), future, future);
+      // The file-system event arrives asynchronously; give it up to two seconds.
+      let paths: string[] = [];
+      for (let i = 0; i < 40 && paths.length === 0; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        await refresher.refreshIfStale(["docs"]);
+        paths = (await store.searchLex("zanzibar")).map(h => h.displayPath);
+      }
+      expect(paths).toEqual(["docs/new.md"]);
+    } finally {
+      refresher.close();
+    }
   });
 
   test("a collection whose root is gone keeps its documents", async () => {
