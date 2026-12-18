@@ -175,8 +175,16 @@ The HTTP server exposes two endpoints:
 
 Before each search, the daemon checks the collections that search covers and
 re-indexes the ones that changed on disk, so a note written a minute ago is
-findable without running `qmd update`. Each collection is checked at most once
-every 30 seconds. The refresh updates the text index only: a new or edited note
+findable without running `qmd update`. The daemon watches each collection's
+folder (FSEvents on macOS, inotify on Linux): a collection with no file event
+since its last check is not walked at all, so the check costs nothing on an
+unchanged collection, and a note saved a second ago is found by the next search.
+Events under hidden folders, `node_modules`-style folders and the collection's
+`ignore` patterns do not count. Because a watcher can miss events, an unchanged
+collection is still walked every 10 minutes, in the background after the
+search has answered. Where a folder cannot be watched, or with
+`QMD_REFRESH_WATCH=0`, each collection is checked at most once every 30
+seconds, before the search. The refresh updates the text index only: a new or edited note
 is found by keyword search right away and by vector search after the next
 `qmd embed`. It never runs a collection's `update:` command, never clears the
 LLM cache, and leaves a collection alone when its folder has vanished or turned
@@ -1275,7 +1283,8 @@ full-corpus answer that looks exactly like a narrow one.
 
 They compare against the index's `modified_at`, which is when the document was
 last indexed with changed content — not the file's mtime. The daemon's index
-refresh keeps those within 30 seconds of each other; for CLI searches, `--since`
+refresh keeps those within one search of each other (30 seconds where a
+folder cannot be watched); for CLI searches, `--since`
 is only as current as your last `qmd update`.
 
 When a filter leaves nothing to search, the empty result says so rather than

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Performance
+
+- The daemon no longer walks every collection folder before a search. It
+  watches each collection's folder and walks one only after a file event
+  under it, so a search on unchanged collections skips the refresh entirely
+  and a note saved a second ago is found by the next search instead of up to
+  30 seconds later. Events under hidden folders, the folders indexing always
+  skips, and a collection's `ignore` patterns do not count. Unchanged
+  collections are still walked every 10 minutes, in the background, in case a
+  watcher missed something. `QMD_REFRESH_WATCH=0`, or a folder that cannot
+  be watched, keeps the old check-every-30-seconds walk.
+
 ## [2.9.0-ko.2] - 2026-12-04
 
 ### Changes

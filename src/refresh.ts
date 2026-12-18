@@ -15,8 +15,9 @@
  *   BM25 immediately and by vector search after the next `qmd embed`.
  */
 
-import { statSync } from "node:fs";
+import { statSync, watch as fsWatch } from "node:fs";
 import { resolve } from "node:path";
+import picomatch from "picomatch";
 import type { QMDStore } from "./index.js";
 import {
   getStoreCollections,
@@ -46,6 +47,17 @@ export type IndexRefresherDeps = {
   readonly now?: () => number;
   readonly cooldownMs?: number;
   readonly onError?: (collection: string, error: unknown) => void;
+  /**
+   * Watch a collection's directory. `onChange` gets the changed path relative to the
+   * collection root (null when the platform does not say); `onFail` means the watcher stopped
+   * and events may have been lost. Returns null when the directory cannot be watched — the
+   * collection then keeps the cooldown walk.
+   */
+  readonly watch?: (
+    collection: RefreshCollection,
+    onChange: (relativePath: string | null) => void,
+    onFail: () => void,
+  ) => { close: () => void } | null;
 };
 
 export type IndexRefresher = {
@@ -53,13 +65,42 @@ export type IndexRefresher = {
   readonly refreshIfStale: (collections: readonly string[]) => Promise<void>;
   /** Re-check now, ignoring the cooldown — for a caller that just wrote into the collection. */
   readonly refreshNow: (collections: readonly string[]) => Promise<void>;
+  /** Stop every watcher. Later queries fall back to the cooldown walk. */
+  readonly close: () => void;
 };
 
 /** How long a collection's last check stays good. Bounds the directory walk, not the re-index. */
 export const REFRESH_COOLDOWN_MS = 30_000;
 
+/**
+ * A watched collection with no event is not walked before a query. Events can still be lost
+ * (a watcher dropping a burst, a volume remounted), so it is walked anyway this often — in the
+ * background, never inside a query.
+ */
+export const WATCHED_SAFETY_WALK_FACTOR = 20;
+
+/** Directories listCollectionFiles never indexes; events under them change nothing. */
+const EXCLUDED_DIRS = new Set(["node_modules", ".git", ".cache", "vendor", "dist", "build"]);
+
+/**
+ * Whether an event at `relativePath` can change what the collection indexes. Mirrors
+ * listCollectionFiles: hidden segments and the excluded directories never count, nor does a
+ * path the collection ignores. Anything else counts — including a bare folder name, which is
+ * all a platform reports when a folder of notes is moved in.
+ */
+const eventCounts = (collection: RefreshCollection, relativePath: string | null): boolean => {
+  if (relativePath === null || relativePath === "") return true;
+  const path = relativePath.split("\\").join("/");
+  const parts = path.split("/");
+  if (parts.some(part => part.startsWith(".") || EXCLUDED_DIRS.has(part))) return false;
+  if (collection.ignore?.length && picomatch(collection.ignore)(path)) return false;
+  return true;
+};
+
 type CollectionState = {
   checkedAt: number;
+  /** The watch sequence number when the last completed walk started (see WatchState). */
+  walkedSeq: number;
   /** When this refresher last re-indexed the collection — see the touched-file note below. */
   refreshedAt: number;
   fileCount: number;
@@ -75,12 +116,52 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   // Set by refreshNow, consumed by the first pass that starts afterwards — that pass walks
   // the directory no matter the cooldown, and a pass that started earlier leaves it set.
   const forced = new Set<string>();
+  // Per watched collection: seq counts the events that could change the index. A walk records
+  // the seq it started at, so "nothing since the last walk" is walkedSeq === seq, and a query
+  // never settles for a walk that started before the last event it could have missed.
+  type WatchState = { seq: number; handle: { close: () => void } | null; failed: boolean };
+  const watches = new Map<string, WatchState>();
+  const inflightSeq = new Map<string, number>();
+  let closed = false;
+
+  const watchStateFor = (collection: RefreshCollection): WatchState | undefined => {
+    if (!deps.watch || closed) return undefined;
+    let w = watches.get(collection.name);
+    if (w) return w.failed ? undefined : w;
+    const state: WatchState = { seq: 0, handle: null, failed: false };
+    watches.set(collection.name, state);
+    const fail = () => {
+      if (state.failed) return;
+      state.failed = true;
+      state.handle?.close();
+      // An event may have been lost with the watcher: walk on the next query.
+      forced.add(collection.name);
+    };
+    try {
+      state.handle = deps.watch(
+        collection,
+        (relativePath) => { if (eventCounts(collection, relativePath)) state.seq++; },
+        fail,
+      );
+    } catch {
+      state.handle = null;
+    }
+    if (!state.handle) {
+      state.failed = true;
+      return undefined;
+    }
+    w = state;
+    return w;
+  };
 
   const refreshOne = async (collection: RefreshCollection & { lastIndexedMs: number | null }): Promise<void> => {
     const startedAt = now();
     const previous = state.get(collection.name);
     const force = forced.delete(collection.name);
-    if (!force && previous && startedAt - previous.checkedAt < cooldownMs) return;
+    const watched = watchStateFor(collection);
+    const startSeq = watched?.seq ?? 0;
+    inflightSeq.set(collection.name, startSeq);
+    if (!force && !watched && previous && startedAt - previous.checkedAt < cooldownMs) return;
 
     const snap = await deps.snapshot(collection);
     // reindexCollection deactivates every document it does not see, and an unmounted drive or
@@ -88,7 +169,7 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     // collection is a choice for someone running `qmd update` by hand, not for a query.
     const vanished = snap.fileCount === 0 && (previous?.fileCount ?? 0) > 0;
     if (vanished) {
-      state.set(collection.name, { ...previous!, checkedAt: startedAt });
+      state.set(collection.name, { ...previous!, checkedAt: startedAt, walkedSeq: startSeq });
       return;
     }
     // reindexCollection only records a change when content changes, so a file whose mtime
@@ -102,6 +183,7 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     if (!somethingIsNewer && !fileSetChanged) {
       state.set(collection.name, {
         checkedAt: startedAt,
+        walkedSeq: startSeq,
         refreshedAt: previous?.refreshedAt ?? 0,
         fileCount: snap.fileCount,
       });
@@ -109,17 +191,38 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
     }
 
     await deps.reindex(collection);
-    state.set(collection.name, { checkedAt: startedAt, refreshedAt: startedAt, fileCount: snap.fileCount });
+    state.set(collection.name, { checkedAt: startedAt, walkedSeq: startSeq, refreshedAt: startedAt, fileCount: snap.fileCount });
+  };
+
+  const startPass = (collection: RefreshCollection & { lastIndexedMs: number | null }): Promise<void> => {
+    const started = refreshOne(collection)
+      .catch((error: unknown) => { deps.onError?.(collection.name, error); })
+      .finally(() => { inflight.delete(collection.name); inflightSeq.delete(collection.name); });
+    inflight.set(collection.name, started);
+    return started;
   };
 
   const refreshShared = (collection: RefreshCollection & { lastIndexedMs: number | null }): Promise<void> => {
+    const watched = watchStateFor(collection);
     const running = inflight.get(collection.name);
-    if (running) return running;
-    const started = refreshOne(collection)
-      .catch((error: unknown) => { deps.onError?.(collection.name, error); })
-      .finally(() => { inflight.delete(collection.name); });
-    inflight.set(collection.name, started);
-    return started;
+    if (!watched) return running ?? startPass(collection);
+
+    const arrivalSeq = watched.seq;
+    const previous = state.get(collection.name);
+    const clean = previous !== undefined && previous.walkedSeq === arrivalSeq && !forced.has(collection.name);
+    if (clean) {
+      // Nothing that could change the index happened since the last walk: answer now, and
+      // let a long-unchecked collection catch lost events in the background.
+      if (!running && now() - previous.checkedAt >= cooldownMs * WATCHED_SAFETY_WALK_FACTOR) {
+        void startPass(collection);
+      }
+      return Promise.resolve();
+    }
+    if (!running) return startPass(collection);
+    // A pass that started before the last event may already have walked past the changed file.
+    const runningSeq = inflightSeq.get(collection.name) ?? -1;
+    if (runningSeq >= arrivalSeq) return running;
+    return running.then(() => refreshShared(collection));
   };
 
   const refreshIfStale = async (names: readonly string[]): Promise<void> => {
@@ -139,6 +242,11 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
 
   return {
     refreshIfStale,
+    close: () => {
+      closed = true;
+      for (const w of watches.values()) w.handle?.close();
+      watches.clear();
+    },
     refreshNow: async (names) => {
       for (const name of names) forced.add(name);
       // A pass already in flight may have walked before the write landed; joining a pass
@@ -176,6 +284,8 @@ export const createStoreIndexRefresher = (
     configPath?: string;
     cooldownMs?: number;
     onError?: (collection: string, error: unknown) => void;
+    /** Watch collection directories so an unchanged collection is never walked before a query (default: on; QMD_REFRESH_WATCH=0 turns it off). */
+    watch?: boolean;
   } = {},
 ): IndexRefresher => {
   const db = store.internal.db;
@@ -205,5 +315,23 @@ export const createStoreIndexRefresher = (
     },
     cooldownMs: options.cooldownMs,
     onError: options.onError,
+    watch: (options.watch ?? process.env.QMD_REFRESH_WATCH !== "0") ? watchCollectionDir : undefined,
   });
+};
+
+/** fs.watch over the whole tree (FSEvents on macOS, inotify per directory on Linux). */
+const watchCollectionDir = (
+  collection: RefreshCollection,
+  onChange: (relativePath: string | null) => void,
+  onFail: () => void,
+): { close: () => void } | null => {
+  try {
+    const watcher = fsWatch(collection.path, { recursive: true, persistent: false }, (_event, filename) => {
+      onChange(filename === null || filename === undefined ? null : String(filename));
+    });
+    watcher.on("error", onFail);
+    return { close: () => watcher.close() };
+  } catch {
+    return null;
+  }
 };
