@@ -1322,25 +1322,31 @@ async function rankAllBatched(model: LlamaModel, context: RankAllContext, query:
   if (longest >= ranker.contextSize) return null;
   const run = async (): Promise<number[]> => {
     const scores = new Array<number>(inputs.length).fill(0);
-    let next = 0;
-    await Promise.all(ranker.sequences.map(async (sequence) => {
-      for (let i = next++; i < inputs.length; i = next++) {
+    // Rounds of one document per sequence. Every sequence is erased first, so the evaluations of a
+    // round are queued in the same tick and node-llama-cpp decodes them as one batch.
+    const todo = inputs.map((input, i) => i).filter((i) => inputs[i]!.length > 0);
+    const width = ranker.sequences.length;
+    for (let from = 0; from < todo.length; from += width) {
+      const round = todo.slice(from, from + width).map((i, k) => {
+        const sequence = ranker.sequences[k]!;
         const input = inputs[i]!;
-        if (input.length === 0) continue;
         const held = sequence.contextTokens;
         let keep = 0;
         while (keep < held.length && keep < input.length - 1 && held[keep] === input[keep]) keep++;
-        if (keep < sequence.nextTokenIndex) {
-          await sequence.eraseContextTokenRanges([{ start: keep, end: sequence.nextTokenIndex }]);
-        }
+        return { i, sequence, input, keep };
+      });
+      await Promise.all(round.map(({ sequence, keep }) => keep < sequence.nextTokenIndex
+        ? sequence.eraseContextTokenRanges([{ start: keep, end: sequence.nextTokenIndex }])
+        : undefined));
+      await Promise.all(round.map(async ({ i, sequence, input, keep }) => {
         const rest = input.slice(keep);
         const items: unknown[] = rest.slice();
         items[rest.length - 1] = [rest[rest.length - 1], { generateNext: { logits: { filter: { tokens: [ranker.yes, ranker.no] } } } }];
         const out = await sequence.controlledEvaluate(items);
         const logits = out[rest.length - 1]!.next.logits!;
         scores[i] = 1 / (1 + Math.exp(-(logits.get(ranker.yes)! - logits.get(ranker.no)!)));
-      }
-    }));
+      }));
+    }
     return scores;
   };
   const current = ranker.queue.then(run, run);
@@ -2099,7 +2105,7 @@ export class LlamaCpp implements LLM {
     this.rerankContextsCreatePromise = (async () => {
       this.touchActivity();
       const model = await this.ensureRerankModel();
-      const n = Math.min(await this.computeParallelism(1000), 4);
+      const n = process.env.QMD_RERANK_BATCH === "1" ? 1 : Math.min(await this.computeParallelism(1000), 4);
       const threads = await this.threadsPerContext(n);
       for (let i = 0; i < n; i++) {
         try {
