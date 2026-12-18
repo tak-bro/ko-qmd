@@ -319,6 +319,41 @@ describe("createIndexRefresher with a watcher", () => {
     expect(f.snapshotted).toEqual(["notes", "notes"]);
   });
 
+  test("watch: close waits for a background walk before returning", async () => {
+    const held = heldSnapshots();
+    const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const snapshot = f.deps.snapshot;
+    let holding = false;
+    const refresher = createIndexRefresher({
+      ...f.deps,
+      snapshot: async (c: RefreshCollection) => { if (holding) await held.hold(); return snapshot(c); },
+    });
+    await refresher.refreshIfStale(["notes"]);
+    holding = true;
+    f.advance(20 * 30_000 + 1);
+    await refresher.refreshIfStale(["notes"]);
+    let closedDone = false;
+    const closing = refresher.close().then(() => { closedDone = true; });
+    await flush();
+    expect(closedDone).toBe(false);
+    held.releaseAll();
+    await closing;
+    expect(closedDone).toBe(true);
+  });
+
+  test("watch: a collection whose folder changed is watched again and walked", async () => {
+    const moving: FakeCollection = { ...notes };
+    const f = watchedDeps([moving], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    const first = f.watch("notes");
+    (moving as { path: string }).path = "/elsewhere";
+    await refresher.refreshIfStale(["notes"]);
+    expect(first.closed()).toBe(true);
+    expect(f.watch("notes")).not.toBe(first);
+    expect(f.snapshotted).toEqual(["notes", "notes"]);
+  });
+
   test("watch: close stops every watcher", async () => {
     const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
     const refresher = createIndexRefresher(f.deps);

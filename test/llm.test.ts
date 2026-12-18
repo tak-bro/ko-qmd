@@ -1447,6 +1447,41 @@ describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
     expect(lane.every((c) => c.disposed)).toBe(true);
   });
 
+  test("query lane: a lane that cannot create a context falls back to the document pool and stays off", async () => {
+    const { llm, pool } = llmWithLane();
+    llm.ensureQueryEmbedContexts = vi.fn().mockRejectedValue(new Error("Failed to create any query embedding context"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = await llm.embedBatch(["short"], { isQuery: true });
+      await llm.embedBatch(["again"], { isQuery: true });
+      expect(first[0]).not.toBeNull();
+      expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(2);
+      expect(llm.ensureQueryEmbedContexts).toHaveBeenCalledTimes(1);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  test("query lane: QMD_EMBED_PARALLELISM=1 opens one query context", async () => {
+    const before = process.env.QMD_EMBED_PARALLELISM;
+    process.env.QMD_EMBED_PARALLELISM = "1";
+    try {
+      const llm = new LlamaCpp({}) as any; // any: stubs private members
+      llm._ciMode = false;
+      llm.touchActivity = vi.fn();
+      const createEmbeddingContext = vi.fn(async () => ({ getEmbeddingFor: vi.fn() }));
+      llm.ensureEmbedModel = vi.fn().mockResolvedValue({ createEmbeddingContext });
+      llm.ensureLlama = vi.fn().mockResolvedValue({ gpu: "metal" });
+      llm.threadsPerContext = vi.fn().mockResolvedValue(0);
+      const contexts = await llm.ensureQueryEmbedContexts();
+      expect(contexts).toHaveLength(1);
+      expect(createEmbeddingContext).toHaveBeenCalledTimes(1);
+    } finally {
+      if (before === undefined) delete process.env.QMD_EMBED_PARALLELISM;
+      else process.env.QMD_EMBED_PARALLELISM = before;
+    }
+  });
+
   test("query lane: QMD_EMBED_QUERY_CONTEXT_SIZE sizes the lane and 0 turns it off", () => {
     expect(resolveQueryEmbedContextSize(undefined)).toBe(512);
     expect(resolveQueryEmbedContextSize("256")).toBe(256);

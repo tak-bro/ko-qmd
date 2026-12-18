@@ -1286,6 +1286,8 @@ export class LlamaCpp implements LLM {
   private embedContexts: LlamaEmbeddingContext[] = [];
   /** Small contexts for short search queries (the "query lane"). */
   private queryEmbedContexts: LlamaEmbeddingContext[] = [];
+  /** Set when the query lane could not create a context; queries then use the document pool. */
+  private queryLaneFailed = false;
   private generateModel: LlamaModel | null = null;
   private rerankModel: LlamaModel | null = null;
   private rerankContexts: Awaited<ReturnType<LlamaModel["createRankingContext"]>>[] = [];
@@ -1833,11 +1835,20 @@ export class LlamaCpp implements LLM {
     this.queryEmbedContextsCreatePromise = (async () => {
       const model = await this.ensureEmbedModel();
       const size = resolveQueryEmbedContextSize();
-      for (let i = 0; i < QUERY_LANE_MAX_CONTEXTS; i++) {
+      // Same cap as the pool: Windows CUDA crashes with overlapping contexts (#519),
+      // and QMD_EMBED_PARALLELISM limits every pool.
+      const llama = await this.ensureLlama();
+      const count = Math.min(
+        QUERY_LANE_MAX_CONTEXTS,
+        resolveSafeParallelism({ gpu: this.isCpuOffloadForced() ? false : llama.gpu, computed: QUERY_LANE_MAX_CONTEXTS }),
+      );
+      const threads = await this.threadsPerContext(count);
+      for (let i = 0; i < count; i++) {
         try {
           this.queryEmbedContexts.push(await model.createEmbeddingContext({
             contextSize: size,
             batchSize: size,
+            ...(threads > 0 ? { threads } : {}),
           }));
         } catch {
           if (this.queryEmbedContexts.length === 0) throw new Error("Failed to create any query embedding context");
@@ -1864,7 +1875,7 @@ export class LlamaCpp implements LLM {
     texts: string[],
     options: EmbedOptions
   ): Promise<(EmbeddingResult | null)[] | null> {
-    if (options.isQuery !== true) return null;
+    if (options.isQuery !== true || this.queryLaneFailed) return null;
     const size = resolveQueryEmbedContextSize();
     if (size <= 0 || texts.length === 0 || texts.length > QUERY_LANE_MAX_TEXTS) return null;
 
@@ -1873,7 +1884,16 @@ export class LlamaCpp implements LLM {
       if (model.tokenize(text).length > size - 8) return null;
     }
 
-    const contexts = await this.ensureQueryEmbedContexts();
+    let contexts: LlamaEmbeddingContext[];
+    try {
+      contexts = await this.ensureQueryEmbedContexts();
+    } catch (error) {
+      // The pool may still fit where the lane did not (memory taken by the pool and the
+      // reranker, or a size the model rejects): fall back, and stop trying the lane.
+      this.queryLaneFailed = true;
+      console.error("Query embedding contexts unavailable, embedding queries on the document pool:", error);
+      return null;
+    }
     const byLoad = contexts
       .map((ctx, i) => ({ ctx, i, load: this.embedContextLoad.get(ctx) ?? 0 }))
       .sort((a, b) => a.load - b.load || a.i - b.i)

@@ -65,8 +65,8 @@ export type IndexRefresher = {
   readonly refreshIfStale: (collections: readonly string[]) => Promise<void>;
   /** Re-check now, ignoring the cooldown — for a caller that just wrote into the collection. */
   readonly refreshNow: (collections: readonly string[]) => Promise<void>;
-  /** Stop every watcher. Later queries fall back to the cooldown walk. */
-  readonly close: () => void;
+  /** Stop every watcher and wait for walks in flight. Later queries fall back to the cooldown walk. */
+  readonly close: () => Promise<void>;
 };
 
 /** How long a collection's last check stays good. Bounds the directory walk, not the re-index. */
@@ -88,13 +88,16 @@ const EXCLUDED_DIRS = new Set(["node_modules", ".git", ".cache", "vendor", "dist
  * path the collection ignores. Anything else counts — including a bare folder name, which is
  * all a platform reports when a folder of notes is moved in.
  */
-const eventCounts = (collection: RefreshCollection, relativePath: string | null): boolean => {
-  if (relativePath === null || relativePath === "") return true;
-  const path = relativePath.split("\\").join("/");
-  const parts = path.split("/");
-  if (parts.some(part => part.startsWith(".") || EXCLUDED_DIRS.has(part))) return false;
-  if (collection.ignore?.length && picomatch(collection.ignore)(path)) return false;
-  return true;
+const eventCounter = (collection: RefreshCollection): ((relativePath: string | null) => boolean) => {
+  const ignored = collection.ignore?.length ? picomatch(collection.ignore) : null;
+  return (relativePath) => {
+    if (relativePath === null || relativePath === "") return true;
+    const path = relativePath.split("\\").join("/");
+    const parts = path.split("/");
+    if (parts.some(part => part.startsWith(".") || EXCLUDED_DIRS.has(part))) return false;
+    if (ignored?.(path)) return false;
+    return true;
+  };
 };
 
 type CollectionState = {
@@ -119,7 +122,7 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   // Per watched collection: seq counts the events that could change the index. A walk records
   // the seq it started at, so "nothing since the last walk" is walkedSeq === seq, and a query
   // never settles for a walk that started before the last event it could have missed.
-  type WatchState = { seq: number; handle: { close: () => void } | null; failed: boolean };
+  type WatchState = { path: string; seq: number; handle: { close: () => void } | null; failed: boolean };
   const watches = new Map<string, WatchState>();
   const inflightSeq = new Map<string, number>();
   let closed = false;
@@ -127,30 +130,36 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   const watchStateFor = (collection: RefreshCollection): WatchState | undefined => {
     if (!deps.watch || closed) return undefined;
     let w = watches.get(collection.name);
-    if (w) return w.failed ? undefined : w;
-    const state: WatchState = { seq: 0, handle: null, failed: false };
-    watches.set(collection.name, state);
+    if (w && w.path === collection.path) return w.failed ? undefined : w;
+    if (w) {
+      // The collection now points elsewhere: the old watcher says nothing about the new folder.
+      w.handle?.close();
+      state.delete(collection.name);
+    }
+    const state_: WatchState = { path: collection.path, seq: 0, handle: null, failed: false };
+    watches.set(collection.name, state_);
     const fail = () => {
-      if (state.failed) return;
-      state.failed = true;
-      state.handle?.close();
+      if (state_.failed) return;
+      state_.failed = true;
+      state_.handle?.close();
       // An event may have been lost with the watcher: walk on the next query.
       forced.add(collection.name);
     };
     try {
-      state.handle = deps.watch(
+      const counts = eventCounter(collection);
+      state_.handle = deps.watch(
         collection,
-        (relativePath) => { if (eventCounts(collection, relativePath)) state.seq++; },
+        (relativePath) => { if (counts(relativePath)) state_.seq++; },
         fail,
       );
     } catch {
-      state.handle = null;
+      state_.handle = null;
     }
-    if (!state.handle) {
-      state.failed = true;
+    if (!state_.handle) {
+      state_.failed = true;
       return undefined;
     }
-    w = state;
+    w = state_;
     return w;
   };
 
@@ -242,10 +251,12 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
 
   return {
     refreshIfStale,
-    close: () => {
+    close: async () => {
       closed = true;
       for (const w of watches.values()) w.handle?.close();
       watches.clear();
+      // A background safety walk may still be re-indexing; the caller closes the store next.
+      await Promise.all([...inflight.values()]);
     },
     refreshNow: async (names) => {
       for (const name of names) forced.add(name);
