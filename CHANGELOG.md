@@ -20,6 +20,12 @@
   each), so a daemon that only searches never allocates the pool. Measured
   embeddings are identical. `QMD_EMBED_QUERY_CONTEXT_SIZE` sets the size;
   `0` puts queries back on the pool.
+- Paired replay of 227 logged searches: daemon footprint 4551 → 2870 MB
+  (warm) and 4251 → 2531 MB (after 600 s idle gaps), refresh stage p50/p90
+  14/27 → 2/3 ms on cold rerank-off searches, top-10 identical for all 227.
+  Cold search latency under real memory pressure is not measured yet: the
+  replay daemons were not pushed out of memory within 600 s. Conditions in
+  `docs/eval/README.md` (Stage 5).
 
 ## [2.9.0-ko.2] - 2026-12-04
 
