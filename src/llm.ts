@@ -76,7 +76,7 @@ export async function withNativeStdoutRedirectedToStderr<T>(fn: () => Promise<T>
 
 import { homedir } from "os";
 import { dirname, join } from "path";
-import { accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
+import { appendFileSync, accessSync, constants, existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "fs";
 import { createRequire } from "node:module";
 import { hangulBigramTail, sharesHangulBigram } from "./hangul.js";
 import { RemoteEmbedder, isRemoteEmbedModel, type RemoteEmbedOptions } from "./remote-embed.js";
@@ -1275,6 +1275,76 @@ async function rankAllReusingPrefix(context: RankAllContext, query: string, docu
   const previous = rankingContextQueues.get(context) ?? Promise.resolve();
   const current = previous.then(run, run);
   rankingContextQueues.set(context, current.catch(() => undefined));
+  return current;
+}
+
+
+// PoC: score a batch on one plain context with several sequences, so node-llama-cpp decodes
+// many documents per llama_decode call. The score is read from the yes/no logits of the last token.
+type BatchRanker = {
+  sequences: {
+    readonly contextTokens: LlamaToken[];
+    readonly nextTokenIndex: number;
+    eraseContextTokenRanges(ranges: { start: number; end: number }[]): Promise<void>;
+    controlledEvaluate(input: unknown[]): Promise<Array<undefined | { next: { logits?: Map<LlamaToken, number> } }>>;
+  }[];
+  yes: LlamaToken;
+  no: LlamaToken;
+  contextSize: number;
+  queue: Promise<unknown>;
+};
+const batchRankers = new WeakMap<object, Promise<BatchRanker>>();
+
+async function rankAllBatched(model: LlamaModel, context: RankAllContext, query: string, documents: string[]): Promise<number[] | null> {
+  const c = rankingInternals(context);
+  if (!c || !c._currentArchRankingAlreadyNormalized) return null;
+  const tokenize = (text: string) => c.model.tokenize(text, false, "trimLeadingSpace");
+  const queryTokens = tokenize(query);
+  const inputs = documents.map((document) => c._getEvaluationInput(queryTokens, tokenize(document)));
+  let pending = batchRankers.get(model);
+  if (!pending) {
+    pending = (async () => {
+      const count = Number(process.env.QMD_RERANK_BATCH_SEQS) || 16;
+      const contextSize = Number(process.env.QMD_RERANK_BATCH_CTX) || 1024;
+      const ctx = await model.createContext({ contextSize, sequences: count, batchSize: Math.min(8192, count * contextSize) });
+      return {
+        sequences: Array.from({ length: count }, () => ctx.getSequence()) as unknown as BatchRanker["sequences"],
+        yes: model.tokenize("yes", false)[0]!,
+        no: model.tokenize("no", false)[0]!,
+        contextSize,
+        queue: Promise.resolve(),
+      };
+    })();
+    batchRankers.set(model, pending);
+  }
+  const ranker = await pending;
+  const longest = inputs.reduce((max, input) => Math.max(max, input.length), 0);
+  if (longest >= ranker.contextSize) return null;
+  const run = async (): Promise<number[]> => {
+    const scores = new Array<number>(inputs.length).fill(0);
+    let next = 0;
+    await Promise.all(ranker.sequences.map(async (sequence) => {
+      for (let i = next++; i < inputs.length; i = next++) {
+        const input = inputs[i]!;
+        if (input.length === 0) continue;
+        const held = sequence.contextTokens;
+        let keep = 0;
+        while (keep < held.length && keep < input.length - 1 && held[keep] === input[keep]) keep++;
+        if (keep < sequence.nextTokenIndex) {
+          await sequence.eraseContextTokenRanges([{ start: keep, end: sequence.nextTokenIndex }]);
+        }
+        const rest = input.slice(keep);
+        const items: unknown[] = rest.slice();
+        items[rest.length - 1] = [rest[rest.length - 1], { generateNext: { logits: { filter: { tokens: [ranker.yes, ranker.no] } } } }];
+        const out = await sequence.controlledEvaluate(items);
+        const logits = out[rest.length - 1]!.next.logits!;
+        scores[i] = 1 / (1 + Math.exp(-(logits.get(ranker.yes)! - logits.get(ranker.no)!)));
+      }
+    }));
+    return scores;
+  };
+  const current = ranker.queue.then(run, run);
+  ranker.queue = current.catch(() => undefined);
   return current;
 }
 
@@ -2530,10 +2600,15 @@ export class LlamaCpp implements LLM {
       texts.slice(i * chunkSize, (i + 1) * chunkSize)
     ).filter(chunk => chunk.length > 0);
 
-    const allScores = await Promise.all(
+    const traceStart = performance.now();
+    const batched = process.env.QMD_RERANK_BATCH === "1" ? await rankAllBatched(model, contexts[0]!, query, texts) : null;
+    const allScores = batched ? [batched] : await Promise.all(
       chunks.map((chunk, i) => rankAllReusingPrefix(activeContexts[i]!, query, chunk))
     );
 
+    if (process.env.QMD_RERANK_TRACE) {
+      appendFileSync(process.env.QMD_RERANK_TRACE, JSON.stringify({ docs: texts.length, docTokens: texts.reduce((s, t) => s + model.tokenize(t).length, 0), queryTokens, ms: Math.round(performance.now() - traceStart), batched: !!batched }) + "\n");
+    }
     // Reassemble scores in original order and sort
     const flatScores = allScores.flat();
     const ranked = texts
