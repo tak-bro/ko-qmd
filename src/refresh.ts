@@ -117,7 +117,9 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   // Per watched collection: seq counts the events that could change the index. A walk records
   // the seq it started at, so "nothing since the last walk" is walkedSeq === seq, and a query
   // never settles for a walk that started before the last event it could have missed.
-  type WatchState = { path: string; seq: number; handle: { close: () => void } | null; failed: boolean };
+  // key: path, pattern and ignore — a collection repointed or re-scoped needs a fresh walk.
+  type WatchState = { key: string; seq: number; handle: { close: () => void } | null; failed: boolean };
+  const watchKey = (c: RefreshCollection): string => JSON.stringify([c.path, c.pattern, c.ignore ?? []]);
   const watches = new Map<string, WatchState>();
   const inflightSeq = new Map<string, number>();
   let closed = false;
@@ -125,13 +127,14 @@ export const createIndexRefresher = (deps: IndexRefresherDeps): IndexRefresher =
   const watchStateFor = (collection: RefreshCollection): WatchState | undefined => {
     if (!deps.watch || closed) return undefined;
     let w = watches.get(collection.name);
-    if (w && w.path === collection.path) return w.failed ? undefined : w;
+    const key = watchKey(collection);
+    if (w && w.key === key) return w.failed ? undefined : w;
     if (w) {
-      // The collection now points elsewhere: the old watcher says nothing about the new folder.
+      // The collection now points elsewhere or indexes other files: walk it again.
       w.handle?.close();
       state.delete(collection.name);
     }
-    const state_: WatchState = { path: collection.path, seq: 0, handle: null, failed: false };
+    const state_: WatchState = { key, seq: 0, handle: null, failed: false };
     watches.set(collection.name, state_);
     const fail = () => {
       if (state_.failed) return;

@@ -1432,6 +1432,14 @@ describe("LlamaCpp query lane (QMD_EMBED_QUERY_CONTEXT_SIZE)", () => {
     expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
   });
 
+  test("query lane: a text past a smaller document limit goes to the pool, which truncates", async () => {
+    const { llm, pool } = llmWithLane();
+    llm.resolveEmbedTokenLimit = vi.fn(() => 256);
+    await llm.embedBatch(["x".repeat(300)], { isQuery: true });
+    expect(lane.flatMap((c) => c.texts)).toEqual([]);
+    expect(pool[0]!.getEmbeddingFor).toHaveBeenCalledTimes(1);
+  });
+
   test("query lane: overlapping queries go to different query contexts", async () => {
     const { llm } = llmWithLane();
     await Promise.all([

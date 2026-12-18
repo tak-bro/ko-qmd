@@ -1882,8 +1882,11 @@ export class LlamaCpp implements LLM {
     if (cap < QUERY_LANE_MAX_CONTEXTS) return null;
 
     const model = await this.ensureEmbedModel();
+    // The lane never truncates: a text past either the lane or the pool's limit
+    // (QMD_EMBED_CONTEXT_SIZE may be smaller) goes to the pool, which does.
+    const limit = Math.min(size - 8, this.resolveEmbedTokenLimit() - 4);
     for (const text of texts) {
-      if (model.tokenize(text).length > size - 8) return null;
+      if (model.tokenize(text).length > limit) return null;
     }
 
     let contexts: LlamaEmbeddingContext[];

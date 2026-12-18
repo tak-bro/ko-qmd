@@ -373,6 +373,18 @@ describe("createIndexRefresher with a watcher", () => {
     expect(f.snapshotted).toEqual(["notes", "notes"]);
   });
 
+  test("watch: a collection whose pattern or ignore changed is walked again", async () => {
+    const scoped: FakeCollection = { ...notes };
+    const f = watchedDeps([scoped], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
+    const refresher = createIndexRefresher(f.deps);
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { pattern: string }).pattern = "**/*.{md,txt}";
+    await refresher.refreshIfStale(["notes"]);
+    (scoped as { ignore?: string[] }).ignore = ["drafts/**"];
+    await refresher.refreshIfStale(["notes"]);
+    expect(f.snapshotted).toEqual(["notes", "notes", "notes"]);
+  });
+
   test("watch: close stops every watcher", async () => {
     const f = watchedDeps([notes], { notes: { fileCount: 3, newestMtimeMs: 400_000 } });
     const refresher = createIndexRefresher(f.deps);
