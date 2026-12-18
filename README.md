@@ -71,7 +71,7 @@ flowchart LR
 
 ### 데몬(HTTP MCP 서버) 기능
 
-- **색인 자동 갱신** — 검색 전에 대상 컬렉션을 확인하고(컬렉션당 30초에 한 번) 바뀐 파일을 다시 색인한다.
+- **색인 자동 갱신** — 컬렉션 폴더를 감시하다가 파일 이벤트가 있던 컬렉션만 검색 전에 다시 색인한다. 바뀐 게 없으면 확인 비용이 없고, 감시할 수 없는 폴더는 30초에 한 번 확인한다.
   데몬이 도는 중에 쓴 노트가 `qmd update` 없이 다음 검색에서 키워드로 잡힌다. 벡터는 `qmd embed` 뒤에 반영된다.
 - **질의 로그** — `QMD_QUERY_LOG=1` 이면 REST `/query` 와 HTTP MCP `query` 호출마다 `~/.cache/qmd/queries-YYYY-MM.jsonl` 에 한 줄을 남긴다
   (결과 경로·점수·소요 시간, 스니펫 없음). 헤더 `X-QMD-Tag`·`X-QMD-Qid`·`X-QMD-Role`·`X-QMD-No-Log` 로 행에 표시를 단다.
@@ -179,6 +179,8 @@ API 전체: [docs/REFERENCE.md § SDK / Library Usage](docs/REFERENCE.md#sdk--li
 | `QMD_RERANK_MAX_DOC_TOKENS` | 리랭커에 보내는 문서당 토큰 cap (기본 256, `0` = 자르지 않음, 요청의 `rerankMaxDocTokens` 가 우선) |
 | `QMD_RERANK_CONTEXT_SIZE` · `QMD_EMBED_CONTEXT_SIZE` · `QMD_EXPAND_CONTEXT_SIZE` | 역할별 context 크기 |
 | `QMD_EMBED_PARALLELISM` | 병렬 context 수 (높으면 RAM/VRAM 고갈) |
+| `QMD_EMBED_QUERY_CONTEXT_SIZE` | 검색 쿼리 전용 embedding context 크기 (기본 512, `0` = 문서 풀 사용) |
+| `QMD_REFRESH_WATCH` | `0` 이면 컬렉션 폴더 감시를 끄고 30초마다 검색 전에 확인 |
 | `QMD_LLAMA_GPU` · `QMD_FORCE_CPU` | GPU 백엔드 선택·끄기 |
 | `QMD_CONFIG_DIR` | 설정 디렉터리 (XDG_CONFIG_HOME 보다 우선) |
 | `QMD_EDITOR_URI` | 터미널 결과의 에디터 링크 템플릿 |

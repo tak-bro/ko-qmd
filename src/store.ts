@@ -8084,7 +8084,7 @@ export async function hybridQuery(
     hooks?.onEmbedStart?.(textsToEmbed.length);
     const embedStart = Date.now();
     signal?.throwIfAborted();
-    const embeddings = await llm.embedBatch(textsToEmbed, signal ? { signal } : undefined);
+    const embeddings = await llm.embedBatch(textsToEmbed, { isQuery: true, ...(signal ? { signal } : {}) });
     signal?.throwIfAborted();
     hooks?.onEmbedDone?.(Date.now() - embedStart);
     signal?.throwIfAborted();
@@ -8511,7 +8511,7 @@ export async function structuredSearch(
       hooks?.onEmbedStart?.(textsToEmbed.length);
       const embedStart = Date.now();
       signal?.throwIfAborted();
-      const embeddings = await llm.embedBatch(textsToEmbed, signal ? { signal } : undefined);
+      const embeddings = await llm.embedBatch(textsToEmbed, { isQuery: true, ...(signal ? { signal } : {}) });
       signal?.throwIfAborted();
       hooks?.onEmbedDone?.(Date.now() - embedStart);
       signal?.throwIfAborted();
