@@ -505,8 +505,18 @@ runs, 96 % of it in the rerank stage.
   order included, were identical for all 232 searches. Rerank-on went from p50 711 to 656 ms and
   697 to 666 ms in two paired runs, p90 from 1222 to 1359 ms and 1243 to 1388 ms, and footprint
   from 2783–2853 MB to 4731–5802 MB. With 8 sequences of 768 tokens it was p50 735 → 697 ms,
-  p90 1312 → 1445 ms. Every sequence evaluates the query again, which at 8 documents per call
-  costs about what the batch saves. Not adopted.
+  p90 1312 → 1445 ms.
+- **Batched decoding, tuned.** A second version queues every evaluation of a round in the same
+  tick, so a round is one decode, uses 14 sequences of 640 tokens and keeps one ranking context
+  instead of four. Three paired warm runs (medians): rerank-on p50 684 → 633 ms (−7 %), p90
+  1189 → 1225 ms, footprint 2652–2914 → 2813–3668 MB, top-10 identical for all 232. `floor`
+  shows more (8 documents of 256 tokens 280 → 216 ms, 27 documents 863 → 749 ms) because it
+  repeats one query, which every sequence then already holds. With a new query per call each
+  sequence evaluates the query again: 287 → 225 ms at 8 documents and 962 → 902 ms at 27.
+  Evaluating the query once and copying it to the other sequences
+  (`_copyStateFromOtherSequence`) was slower (255 and 931 ms), moved scores by up to 2.5e-3
+  and changed the order at 27 documents. Not adopted: 7 % at the median, nothing at p90, and
+  about 770 MB more memory.
 
 Within 70 ms the GPU decodes about 800 tokens, and one rerank call sends 2,048 document tokens at
 the median. Getting there means fewer candidates, a lower token cap or a smaller model. Each of those changes the
